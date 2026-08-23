@@ -11,6 +11,8 @@ PREFIX_FILE="$STATE_DIR/prefix"
 TEMPLATE_FILE="$STATE_DIR/template"
 RECORDING_STATE_FILE="$STATE_DIR/recording"
 PROCESSING_STATE_FILE="$STATE_DIR/processing"
+PHASE_STATE_FILE="$STATE_DIR/phase"
+PHASE_LOCK_FILE="$STATE_DIR/phase.lock"
 ACTIVE_CAPTURE_FILE="$STATE_DIR/active-capture"
 LAST_PIPELINE_ERROR_FILE="$STATE_DIR/last-pipeline-error"
 CAPTURE_DIR="$STATE_DIR/captures"
@@ -56,6 +58,7 @@ Usage:
   voice-notes binding --clear
   voice-notes binding --remove-integration
   voice-notes record start|stop|cancel
+  voice-notes acknowledge
   voice-notes open [default|live-edit|omawrite]
   voice-notes launch
   voice-notes open-bindings
@@ -86,6 +89,150 @@ write_state() {
   chmod 600 "$tmp"
   printf '%s\n' "$value" > "$tmp"
   mv -f "$tmp" "$STATE_DIR/$name"
+}
+
+ensure_phase_lock() {
+  ensure_state_dir
+  touch -- "$PHASE_LOCK_FILE"
+  chmod 600 "$PHASE_LOCK_FILE"
+}
+
+phase_name_from_record() {
+  local record=$1 phase generation deadline extra
+  IFS=$'\t' read -r phase generation deadline extra <<< "$record"
+  case $phase in
+    idle|recording|transcribing|error)
+      [[ -z $generation && -z $deadline && -z $extra ]] && printf '%s' "$phase" \
+        || printf 'idle'
+      ;;
+    success|cancelled)
+      if [[ -n $generation && $generation =~ ^[A-Za-z0-9._-]+$ \
+          && $deadline =~ ^[1-9][0-9]{9,15}$ && -z $extra ]]; then
+        printf '%s' "$phase"
+      else
+        printf 'idle'
+      fi
+      ;;
+    *) printf 'idle' ;;
+  esac
+}
+
+normalize_phase_record() {
+  local record=$1 phase
+  phase=$(phase_name_from_record "$record")
+  if [[ $phase == success || $phase == cancelled ]]; then
+    printf '%s' "$record"
+  else
+    printf '%s' "$phase"
+  fi
+}
+
+read_phase_record_unlocked() {
+  local value=idle
+  if [[ -f $PHASE_STATE_FILE ]]; then
+    IFS= read -r value < "$PHASE_STATE_FILE" || true
+  fi
+  normalize_phase_record "$value"
+}
+
+read_phase_record() {
+  ensure_phase_lock
+  (
+    flock -s 9
+    read_phase_record_unlocked
+  ) 9>> "$PHASE_LOCK_FILE"
+}
+
+write_phase() {
+  local phase=$1
+  case $phase in
+    idle|recording|transcribing|error) ;;
+    *) die "invalid phase: $phase" ;;
+  esac
+  ensure_phase_lock
+  (
+    flock -x 9
+    write_state phase "$phase"
+  ) 9>> "$PHASE_LOCK_FILE"
+}
+
+duration_ms() {
+  local value=$1 fallback=$2 whole fraction milliseconds
+  if [[ $value =~ ^([0-9]{1,4})(\.([0-9]{1,3}))?$ ]]; then
+    whole=$((10#${BASH_REMATCH[1]}))
+    fraction=${BASH_REMATCH[3]:-0}000
+    fraction=${fraction:0:3}
+    milliseconds=$((whole * 1000 + 10#$fraction))
+    if (( milliseconds >= 1 && milliseconds <= 60000 )); then
+      printf '%s' "$milliseconds"
+      return
+    fi
+  fi
+  printf '%s' "$fallback"
+}
+
+success_duration_ms() {
+  duration_ms "${VOICE_NOTES_SUCCESS_DURATION:-2}" 2000
+}
+
+cancelled_duration_ms() {
+  duration_ms "${VOICE_NOTES_CANCELLED_DURATION:-1}" 1000
+}
+
+empty_capture_grace_ms() {
+  local value=${VOICE_NOTES_EMPTY_CAPTURE_GRACE_MS:-1000}
+  if [[ $value =~ ^[1-9][0-9]{0,3}$ ]] && ((10#$value <= 5000)); then
+    printf '%s' "$((10#$value))"
+  else
+    printf '1000'
+  fi
+}
+
+write_transient_phase() {
+  local phase=$1 capture=$2 duration=$3 generation deadline
+  case $phase in success|cancelled) ;; *) die "invalid transient phase: $phase" ;; esac
+  generation=${capture##*/}
+  deadline=$(( $(date +%s%3N) + duration ))
+  ensure_phase_lock
+  (
+    flock -x 9
+    write_state phase "$phase"$'\t'"$generation"$'\t'"$deadline"
+  ) 9>> "$PHASE_LOCK_FILE"
+}
+
+write_success_phase() {
+  write_transient_phase success "$1" "$(success_duration_ms)"
+}
+
+write_cancelled_phase() {
+  write_transient_phase cancelled "$1" "$(cancelled_duration_ms)"
+}
+
+expire_transient_phase() {
+  local phase=$1 generation=$2 deadline=$3 current expected
+  expected="$phase"$'\t'"$generation"$'\t'"$deadline"
+  ensure_phase_lock
+  (
+    flock -x 9
+    current=$(read_phase_record_unlocked)
+    if [[ $current == "$expected" && $(date +%s%3N) -ge $deadline ]]; then
+      write_state phase idle
+    fi
+  ) 9>> "$PHASE_LOCK_FILE"
+}
+
+read_current_phase_record() {
+  local record phase generation deadline
+  record=$(read_phase_record)
+  phase=$(phase_name_from_record "$record")
+  if [[ $phase == success || $phase == cancelled ]]; then
+    IFS=$'\t' read -r phase generation deadline <<< "$record"
+    if [[ $(date +%s%3N) -ge $deadline ]]; then
+      expire_transient_phase "$phase" "$generation" "$deadline"
+      record=$(read_phase_record)
+    fi
+  fi
+  printf '%s' "$record"
 }
 
 read_target() {
@@ -131,6 +278,17 @@ init_state() {
   [[ -f $TEMPLATE_FILE ]] || write_state template "$(read_template)"
   [[ -f $RECORDING_STATE_FILE ]] || write_state recording 0
   [[ -f $PROCESSING_STATE_FILE ]] || write_state processing 0
+  if [[ ! -f $PHASE_STATE_FILE ]]; then
+    if is_recording; then
+      write_phase recording
+    elif is_processing; then
+      write_phase transcribing
+    elif [[ -s $LAST_PIPELINE_ERROR_FILE ]]; then
+      write_phase error
+    else
+      write_phase idle
+    fi
+  fi
   [[ -f $BINDING_FILE ]] || write_state binding "$DEFAULT_BINDING"
   [[ -f $BINDING_OVERRIDE_FILE ]] || write_state binding-override 0
 }
@@ -149,6 +307,31 @@ is_recording() {
 
 is_processing() {
   read_boolean_state "$PROCESSING_STATE_FILE"
+}
+
+read_phase() {
+  local record
+  record=$(read_current_phase_record)
+  phase_name_from_record "$record"
+}
+
+acknowledge_phase() {
+  local record phase
+  [[ $# -eq 0 ]] || die 'acknowledge takes no arguments'
+  init_state
+  ensure_phase_lock
+  (
+    flock -x 9
+    record=$(read_phase_record_unlocked)
+    phase=$(phase_name_from_record "$record")
+    if [[ ${VOICE_NOTES_TEST_ACKNOWLEDGE_MARKER:-} ]]; then
+      : > "$VOICE_NOTES_TEST_ACKNOWLEDGE_MARKER"
+      sleep "${VOICE_NOTES_TEST_ACKNOWLEDGE_DELAY:-0}"
+    fi
+    if [[ $phase == error || $phase == success ]]; then
+      write_state phase idle
+    fi
+  ) 9>> "$PHASE_LOCK_FILE"
 }
 
 read_pipeline_error() {
@@ -740,7 +923,8 @@ doctor_json() {
 }
 
 state_json() {
-  local count target template legacy_prefix binding binding_override recent recording=false processing=false
+  local count target template legacy_prefix binding binding_override recent phase phase_record
+  local recording=false processing=false
   local pipeline_error doctor
   [[ $# -le 1 ]] || die 'state expects at most one count'
   command -v jq >/dev/null 2>&1 || die 'jq is required for state output'
@@ -753,6 +937,8 @@ state_json() {
   recent=$(recent_notes "$count")
   is_recording && recording=true
   is_processing && processing=true
+  phase_record=$(read_current_phase_record)
+  phase=$(phase_name_from_record "$phase_record")
   pipeline_error=$(read_pipeline_error)
   doctor=$(doctor_json)
 
@@ -762,6 +948,8 @@ state_json() {
     --arg prefix "$legacy_prefix" \
     --arg binding "$binding" \
     --arg bindingOverride "$binding_override" \
+    --arg phase "$phase" \
+    --arg phaseRecord "$phase_record" \
     --arg recent "$recent" \
     --arg pipelineError "$pipeline_error" \
     --argjson doctor "$doctor" \
@@ -770,6 +958,7 @@ state_json() {
     --argjson processing "$processing" \
     '{target: $target, template: $template, prefix: $prefix, binding: $binding,
       bindingOverride: ($bindingOverride == "1"), count: $count,
+      phase: $phase, phaseRecord: $phaseRecord,
       recording: $recording, processing: $processing,
       pipelineError: $pipelineError, doctor: $doctor,
       recent: (if $recent == "" then [] else ($recent | split("\n")) end)}'
@@ -796,20 +985,25 @@ format_file_with_template() {
   done < "$source"
 }
 
-append_payload() {
+append_payload_unlocked() {
   local payload=$1 target=$2 parent last_byte=""
   parent=$(dirname -- "$target")
   [[ -d $parent && -w $parent ]] || return 1
   [[ ! -d $target && ( ! -e $target || -w $target ) ]] || return 1
 
+  exec 8>> "$target"
+  if [[ -s $target ]]; then
+    last_byte=$(tail -c 1 -- "$target" | od -An -tuC | tr -d '[:space:]')
+    [[ $last_byte == 10 ]] || printf '\n' >&8
+  fi
+  cat -- "$payload" >&8
+}
+
+append_payload() {
+  local payload=$1 target=$2
   (
     flock -x 9
-    exec 8>> "$target"
-    if [[ -s $target ]]; then
-      last_byte=$(tail -c 1 -- "$target" | od -An -tuC | tr -d '[:space:]')
-      [[ $last_byte == 10 ]] || printf '\n' >&8
-    fi
-    cat -- "$payload" >&8
+    append_payload_unlocked "$payload" "$target" || exit 1
   ) 9> "$APPEND_LOCK_FILE"
 }
 
@@ -819,16 +1013,27 @@ cleanup_capture() {
     "$capture.target" "$capture.formatted"
 }
 
+finalize_cancelled() {
+  local capture=$1
+  cleanup_capture "$capture"
+  clear_pipeline_error
+  write_state recording 0
+  write_state processing 0
+  write_cancelled_phase "$capture"
+}
+
 finalize_failure() {
   local capture=$1 message=$2
   write_pipeline_error "$message Capture retained at $capture"
   write_state recording 0
   write_state processing 0
+  write_phase error
   return 1
 }
 
 finalize_capture() {
-  local capture=$1 target template epoch payload status_class="" attempt
+  local capture=$1 target template epoch payload status_class="" attempt now
+  local empty_idle_since=0 empty_grace
   local attempts=${VOICE_NOTES_FINALIZE_ATTEMPTS:-480}
   local interval=${VOICE_NOTES_FINALIZE_INTERVAL:-0.25}
   capture_is_owned "$capture" || die 'finalize received an unsafe capture path'
@@ -847,11 +1052,23 @@ finalize_capture() {
   else
     epoch=$(date +%s)
   fi
+  empty_grace=$(empty_capture_grace_ms)
 
   for ((attempt = 1; attempt <= attempts; attempt++)); do
     status_class=$(voxtype_status_class)
-    if [[ $status_class == idle && -s $capture ]]; then
-      break
+    if [[ $status_class == idle ]]; then
+      if [[ -s $capture ]]; then
+        break
+      fi
+      now=$(date +%s%3N)
+      if (( empty_idle_since == 0 )); then
+        empty_idle_since=$now
+      elif (( now - empty_idle_since >= empty_grace )); then
+        finalize_cancelled "$capture"
+        return 0
+      fi
+    else
+      empty_idle_since=0
     fi
     if [[ $status_class == stopped ]]; then
       finalize_failure "$capture" 'Voxtype stopped before the note could be finalized.'
@@ -879,6 +1096,7 @@ finalize_capture() {
   clear_pipeline_error
   write_state recording 0
   write_state processing 0
+  write_success_phase "$capture"
 }
 
 record_start() {
@@ -918,10 +1136,13 @@ record_start() {
 
   if voxtype record start --file="$capture"; then
     write_state recording 1
+    write_phase recording
   else
     cleanup_capture "$capture"
     rm -f -- "$ACTIVE_CAPTURE_FILE"
+    write_pipeline_error 'Voxtype could not start recording.'
     write_state recording 0
+    write_phase error
     return 1
   fi
 }
@@ -932,6 +1153,7 @@ record_stop() {
   voxtype record stop || return 1
   write_state recording 0
   write_state processing 1
+  write_phase transcribing
   rm -f -- "$ACTIVE_CAPTURE_FILE"
   script=$VOICE_NOTES_EXECUTABLE
   nohup "$script" finalize "$capture" >> "$STATE_DIR/finalizer.log" 2>&1 &
@@ -939,14 +1161,14 @@ record_stop() {
 
 record_cancel() {
   local capture=""
-  voxtype record cancel || true
   capture=$(read_active_capture) || true
-  if [[ -n $capture ]]; then
-    cleanup_capture "$capture"
-  fi
+  [[ -n $capture ]] || die 'no active Voice Notes recording was found'
+  voxtype record cancel || true
+  cleanup_capture "$capture"
   rm -f -- "$ACTIVE_CAPTURE_FILE"
   write_state recording 0
   write_state processing 0
+  write_cancelled_phase "$capture"
   clear_pipeline_error
 }
 
@@ -1109,6 +1331,10 @@ case $command in
       cancel) record_cancel ;;
       *) die 'record expects start, stop, or cancel' ;;
     esac
+    ;;
+  acknowledge)
+    shift
+    acknowledge_phase "$@"
     ;;
   format)
     [[ $# -eq 1 ]] || die 'format takes no arguments'

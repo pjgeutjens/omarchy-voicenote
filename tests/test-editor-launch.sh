@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Verify editor dispatch without opening real desktop applications.
+
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_root=$(mktemp -d)
 trap 'rm -rf -- "$test_root"' EXIT
@@ -17,7 +19,7 @@ printf '%s\n' "${VOICE_NOTES_TEST_EDITOR:-nvim}"
 EOF
 chmod +x "$test_bin/omarchy-default-editor"
 
-for command_name in omarchy-launch-editor omarchy-launch-or-focus-tui nvim code; do
+for command_name in omarchy-launch-editor omarchy-launch-or-focus-tui nvim code omawrite; do
   cat > "$test_bin/$command_name" <<'EOF'
 #!/usr/bin/env bash
 {
@@ -50,6 +52,16 @@ mapfile -t call < "$call_file"
 [[ ${call[0]} == omarchy-launch-editor ]]
 [[ ${call[1]} == --inline ]]
 [[ ${call[2]} == "$target" ]]
+
+run_notes open live-edit
+mapfile -t call < "$call_file"
+[[ ${call[0]} == nvim ]]
+[[ ${call[4]} == "$target" ]]
+
+run_notes open omawrite
+mapfile -t call < "$call_file"
+[[ ${call[0]} == omawrite ]]
+[[ ${call[1]} == "$target" ]]
 
 VOICE_NOTES_TEST_EDITOR=nvim run_notes launch
 mapfile -t call < "$call_file"

@@ -4,12 +4,14 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "." as VoiceNotesCore
+import "VoiceNotesPresentation.js" as Presentation
 
 BarWidget {
   id: root
   moduleName: "io.github.pjgeutjens.voicenotes"
 
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property string phase: Presentation.normalizePhase(VoiceNotesCore.VoiceNotesState.phase)
 
   function configuredRecentCount() {
     var value = Number(root.setting("recentCount", 5))
@@ -118,6 +120,7 @@ BarWidget {
         target: VoiceNotesCore.VoiceNotesState.target,
         lineTemplate: VoiceNotesCore.VoiceNotesState.lineTemplate,
         binding: VoiceNotesCore.VoiceNotesState.binding,
+        phase: root.phase,
         recording: VoiceNotesCore.VoiceNotesState.recording,
         processing: VoiceNotesCore.VoiceNotesState.processing,
         ready: VoiceNotesCore.VoiceNotesState.ready,
@@ -134,15 +137,15 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: VoiceNotesCore.VoiceNotesState.recording ? "󰕽" : "󱀡"
-    tooltipText: VoiceNotesCore.VoiceNotesState.recording
-      ? "Recording voice note…"
-      : (VoiceNotesCore.VoiceNotesState.processing
-        ? "Transcribing voice note…"
-        : (!VoiceNotesCore.VoiceNotesState.ready
-          ? "Voice Notes setup needs attention"
-          : "Voice notes · Right-click to open target file"))
-    active: VoiceNotesCore.VoiceNotesState.recording
+    text: Presentation.icon(root.phase)
+    tooltipText: Presentation.tooltip(root.phase, VoiceNotesCore.VoiceNotesState.ready)
+    active: Presentation.active(root.phase)
+    activeColor: {
+      var role = Presentation.colorRole(root.phase)
+      if (role === "urgent") return root.bar ? root.bar.urgent : Color.urgent
+      if (role === "accent") return Color.accent
+      return root.bar ? root.bar.barForeground : Color.foreground
+    }
 
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) VoiceNotesCore.VoiceNotesState.refresh()

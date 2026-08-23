@@ -9,8 +9,8 @@ A compact Omarchy bar plugin for a file-backed voice-note inbox.
 - Choose how many recent notes to show.
 - Open the target in the editor selected through Omarchy.
 - Keep ordinary `F9` cursor dictation separate from voice-note capture.
-- Show a Material Design comment-quote glyph while idle and a theme-defined urgent voicemail glyph
-  while a voice note is recording.
+- Show the capture lifecycle in the bar: idle, recording, transcribing, success,
+  no-note, or failure.
 
 ## Current requirements
 
@@ -73,7 +73,8 @@ The local installer validates and copies the complete self-contained plugin into
 `--cli` to explicitly request terminal command links, or `--replace-cli` after
 reviewing a reported collision. It does not overwrite the user's existing target
 or line template and never modifies Voxtype configuration. A fresh install does
-not modify Hyprland either.
+not modify Hyprland either. Local validation uses `qmltestrunner` from the
+`qt6-declarative` package and reports that dependency explicitly when it is absent.
 
 ## Capture ownership
 
@@ -99,6 +100,7 @@ profile and does not depend on Voxtype's global `file_mode`.
   restores the previous value.
 - While editing the target, Shift+Enter opens Omarchy's native desktop file
   selector. Choosing a file makes it the active target; cancelling changes nothing.
+  When the selector closes, the panel returns with the Target File row selected.
 - After opening from the bar, `j`/`k` or Up/Down immediately move between the
   target, line template, recording keybinding, recent count, open-file row, and About. Enter
   edits or opens; on Recent Notes it toggles the note list. `h`/`l` adjust the
@@ -124,6 +126,13 @@ profile and does not depend on Voxtype's global `file_mode`.
   restores any action that its previous keybinding temporarily overrode.
 - Hold the configured recording keybinding to record a note with the current
   target and line template.
+- The bar icon changes from the idle quote to an urgent microphone while
+  recording, a transcription indicator after release, and a theme-accented
+  check for two seconds after a successful append. If Voxtype returns to idle
+  without producing any text, Voice Notes shows `󰜺` for one second and creates
+  no note. A failed capture shows an urgent cross until the panel is opened or
+  another recording begins. Opening the panel acknowledges only the icon; the
+  recoverable error remains visible.
 
 ## Line templates
 
@@ -201,3 +210,6 @@ text mode to plugins.
 ```sh
 ./scripts/validate.sh
 ```
+
+Validation includes the complete capture pipeline and the bar presentation for
+every lifecycle phase.

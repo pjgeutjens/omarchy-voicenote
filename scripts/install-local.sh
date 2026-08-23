@@ -24,7 +24,8 @@ done
 "$source_dir/scripts/validate.sh"
 
 mkdir -p "$plugin_dir"
-for file in manifest.json qmldir VoiceNotesState.qml BarWidget.qml Panel.qml README.md; do
+for file in manifest.json qmldir VoiceNotesState.qml VoiceNotesPhase.js VoiceNotesPresentation.js VoiceNotesText.js \
+  BarWidget.qml Panel.qml README.md; do
   install -m644 "$source_dir/$file" "$plugin_dir/$file"
 done
 for file in voice-notes live-edit install-cli uninstall-cli; do

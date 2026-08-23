@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Verify Neovim reconciliation against an isolated temporary target.
+
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_root=$(mktemp -d)
 trap 'rm -rf -- "$test_root"' EXIT
@@ -70,6 +72,7 @@ EOF
 
 LIVE_EDIT_TEST_PLUGIN="$repo_dir/share/live-edit/plugin/live-edit.lua" \
   LIVE_EDIT_TEST_FILE="$test_file" \
-  nvim --headless -u NONE -n -c "luafile $test_lua"
+  NVIM_LOG_FILE="$test_root/nvim.log" \
+    nvim --headless -u NONE -n -c "luafile $test_lua"
 
 printf 'live-edit tests passed\n'

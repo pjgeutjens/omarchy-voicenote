@@ -3,6 +3,8 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "VoiceNotesPhase.js" as PhaseState
+import "VoiceNotesText.js" as SafeText
 
 Item {
   id: root
@@ -12,6 +14,9 @@ Item {
   property bool initialized: false
   property bool recording: false
   property bool processing: false
+  property string phase: "idle"
+  property string phaseGeneration: ""
+  property double phaseExpiresAt: 0
   property bool ready: false
   // Reading state is a background poll and must not disable focused editors.
   // Only a setting-changing action should temporarily lock the fields.
@@ -37,25 +42,22 @@ Item {
   property string _actionValue: ""
   signal bindingApplied(bool success)
   signal bindingConflict(string shortcut, string detail)
+  signal targetPickerFinished()
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME")
     || Quickshell.env("HOME") + "/.local/state"
   readonly property string pluginRoot: Quickshell.env("HOME")
     + "/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes"
   readonly property string voiceNotesCommand: pluginRoot + "/bin/voice-notes"
-  readonly property string recordingStatePath: stateHome + "/voice-notes/recording"
+  readonly property string phaseStatePath: stateHome + "/voice-notes/phase"
 
   function plainText(raw) {
-    return String(raw || "")
-      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    return SafeText.plainText(raw)
   }
 
   // Shared Omarchy components can choose their own text format. Only send
   // values through this helper if a command-derived string must enter one.
   function markupSafeText(raw) {
-    return root.plainText(raw)
-      .replace(/&/g, "＆")
-      .replace(/</g, "‹")
-      .replace(/>/g, "›")
+    return SafeText.markupSafeText(raw)
   }
 
   function elideError(raw) {
@@ -71,12 +73,23 @@ Item {
     stateProcess.running = true
   }
 
+  function applyPhase(raw) {
+    var value = PhaseState.parse(raw, Date.now())
+    root.phaseGeneration = value.generation
+    root.phaseExpiresAt = value.expiresAt
+    root.phase = value.phase
+    root.recording = value.phase === "recording"
+    root.processing = value.phase === "transcribing"
+  }
+
   function applyState(raw) {
     try {
       var value = JSON.parse(String(raw || ""))
       if (!value || typeof value.target !== "string" || typeof value.template !== "string"
           || typeof value.binding !== "string"
           || typeof value.bindingOverride !== "boolean"
+          || typeof value.phase !== "string"
+          || typeof value.phaseRecord !== "string"
           || !value.doctor || typeof value.doctor.ready !== "boolean"
           || !(value.doctor.checks instanceof Array)
           || !(value.doctor.writes instanceof Array)
@@ -116,8 +129,7 @@ Item {
       root.lineTemplate = root.plainText(value.template)
       root.binding = root.plainText(value.binding)
       root.bindingOverride = value.bindingOverride
-      root.recording = value.recording === true
-      root.processing = value.processing === true
+      root.applyPhase(value.phaseRecord)
       root.ready = value.doctor.ready === true
       root.recentNotes = notes
       root.doctorChecks = checks
@@ -149,7 +161,7 @@ Item {
   }
 
   function pickTarget() {
-    root.runAction(["pick-target"], "target")
+    return root.runAction(["pick-target"], "pick-target")
   }
 
   function setTemplate(value) {
@@ -170,11 +182,29 @@ Item {
     return root.runAction(["binding", "--clear"], "binding", "")
   }
 
+  function acknowledgePhase() {
+    if (!root.installed || root.phase !== "error" || acknowledgeProcess.running) return
+    acknowledgeProcess.command = [root.voiceNotesCommand, "acknowledge"]
+    acknowledgeProcess.running = true
+  }
+
   function setRecentCount(value) {
     var next = Math.max(1, Math.min(10, Math.round(Number(value) || 5)))
     if (next === root.recentCount) return
     root.recentCount = next
     root.refresh()
+  }
+
+  Timer {
+    id: transientPhaseExpiryTimer
+    interval: Math.max(1, Math.min(2147483647, root.phaseExpiresAt - Date.now()))
+    repeat: false
+    running: (root.phase === "success" || root.phase === "cancelled")
+      && root.phaseExpiresAt > Date.now()
+    onTriggered: {
+      root.applyPhase("idle")
+      root.refresh()
+    }
   }
 
   Timer {
@@ -186,12 +216,12 @@ Item {
   }
 
   FileView {
-    id: recordingStateFile
-    path: root.recordingStatePath
+    id: phaseStateFile
+    path: root.phaseStatePath
     watchChanges: true
     printErrors: false
-    onLoaded: root.recording = String(text()).trim() === "1"
-    onLoadFailed: root.recording = false
+    onLoaded: root.applyPhase(text())
+    onLoadFailed: root.applyPhase("idle")
     onFileChanged: reload()
   }
 
@@ -229,6 +259,12 @@ Item {
   }
 
   Process {
+    id: acknowledgeProcess
+    running: false
+    command: []
+  }
+
+  Process {
     id: actionProcess
     running: false
     command: []
@@ -258,10 +294,12 @@ Item {
       if (exitCode !== 0) {
         root.lastError = root.elideError(stderr || stdout || "voice-notes action failed")
         if (kind === "binding") root.bindingApplied(false)
+        if (kind === "pick-target") root.targetPickerFinished()
         return
       }
       root.lastError = ""
       if (kind === "binding") root.bindingApplied(true)
+      if (kind === "pick-target") root.targetPickerFinished()
       Qt.callLater(root.refresh)
     }
   }

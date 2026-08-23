@@ -14,6 +14,7 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
   property bool pickingTarget: false
+  property bool restoreTargetCursor: false
   property bool capturingBinding: false
   property bool overrideConfirmOpen: false
   property bool aboutOpen: false
@@ -212,8 +213,11 @@ Panel {
     if (!targetField.enabled) return
     root.pickingTarget = true
     targetField.text = VoiceNotesCore.VoiceNotesState.target
+    if (!VoiceNotesCore.VoiceNotesState.pickTarget()) {
+      root.pickingTarget = false
+      return
+    }
     root.close()
-    VoiceNotesCore.VoiceNotesState.pickTarget()
   }
 
   function setRecentCount(value) {
@@ -298,16 +302,22 @@ Panel {
   onOpenedChanged: {
     VoiceNotesCore.VoiceNotesState.panelOpen = root.opened
     if (root.opened) {
+      var returnFromTargetPicker = root.restoreTargetCursor
+      root.restoreTargetCursor = false
       root.pickingTarget = false
       root.aboutOpen = false
       root.templateHelpOpen = false
-      root.cursorActive = false
+      root.cursorActive = returnFromTargetPicker
       root.focusSection = "target"
       if (scrollArea && scrollArea.contentItem)
         scrollArea.contentItem.contentY = 0
       VoiceNotesCore.VoiceNotesState.refresh()
+      VoiceNotesCore.VoiceNotesState.acknowledgePhase()
       root.syncEditors()
-      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+      Qt.callLater(function() {
+        keyCatcher.forceActiveFocus()
+        if (returnFromTargetPicker) root.scrollCursorIntoView()
+      })
     } else if (root.capturingBinding) {
       root.stopBindingCapture()
     }
@@ -320,6 +330,14 @@ Panel {
     function onLineTemplateChanged() { root.syncEditors() }
     function onBindingChanged() { root.syncEditors() }
     function onLastErrorChanged() { root.syncEditors() }
+    function onTargetPickerFinished() {
+      if (!root.pickingTarget) return
+      root.restoreTargetCursor = true
+      root.open()
+    }
+    function onPhaseChanged() {
+      if (root.opened) VoiceNotesCore.VoiceNotesState.acknowledgePhase()
+    }
     function onBindingApplied(success) {
       if (success) {
         root.overrideConfirmOpen = false
@@ -436,7 +454,8 @@ Panel {
           width: parent.width
           iconComponent: notesIcon
           title: "Voice Notes"
-          meta: VoiceNotesCore.VoiceNotesState.processing
+          meta: VoiceNotesCore.VoiceNotesState.markupSafeText(
+            VoiceNotesCore.VoiceNotesState.processing
             ? "Transcribing and appending the last note"
             : (!VoiceNotesCore.VoiceNotesState.ready
               ? "Setup needs attention"
@@ -444,7 +463,7 @@ Panel {
             ? (VoiceNotesCore.VoiceNotesState.bindingOverride
               ? VoiceNotesCore.VoiceNotesState.binding + " temporarily overrides another keybinding"
               : VoiceNotesCore.VoiceNotesState.binding + " records into the active inbox")
-            : "Choose a recording keybinding"))
+            : "Choose a recording keybinding")))
           foreground: root.contentForeground
           fontFamily: root.contentFontFamily
         }
@@ -989,9 +1008,10 @@ Panel {
         anchors.fill: parent
         opened: root.overrideConfirmOpen
         z: 20
-        message: root.pendingBinding + " is already occupied.\n\n"
+        message: VoiceNotesCore.VoiceNotesState.markupSafeText(
+          root.pendingBinding + " is already occupied.\n\n"
           + root.pendingConflict
-          + "\n\nOverride it while Voice Notes uses this keybinding? Its original configuration stays untouched and returns when you change the keybinding."
+          + "\n\nOverride it while Voice Notes uses this keybinding? Its original configuration stays untouched and returns when you change the keybinding.")
         cancelText: "Cancel"
         confirmText: "Override"
         background: bar ? bar.background : Color.background

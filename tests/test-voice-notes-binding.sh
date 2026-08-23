@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Verify managed Hyprland binding installation, overrides, and removal.
+
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 test_root=$(mktemp -d)
 trap 'rm -rf -- "$test_root"' EXIT
@@ -58,6 +60,10 @@ grep -Fq 'pcall(require, "hypr.voice-notes-bindings")' "$test_home/.config/hypr/
 ! grep -Fq 'hl.unbind' "$test_home/.config/hypr/voice-notes-bindings.lua"
 grep -Fq 'hl.define_submap("voice-notes-shortcut-capture"' "$test_home/.config/hypr/voice-notes-bindings.lua"
 grep -Fq 'non_consuming = true' "$test_home/.config/hypr/voice-notes-bindings.lua"
+! grep -Fq 'voice-notes-cancel-window' "$test_home/.config/hypr/voice-notes-bindings.lua"
+! grep -Fq 'voice_notes_cancel_window' "$test_home/.config/hypr/voice-notes-bindings.lua"
+! grep -Fq 'voice-notes record cancel' "$test_home/.config/hypr/voice-notes-bindings.lua"
+luac -p "$test_home/.config/hypr/voice-notes-bindings.lua"
 
 run_notes binding 'control+f10' >/dev/null
 [[ $(run_notes binding) == 'CTRL + F10' ]]
