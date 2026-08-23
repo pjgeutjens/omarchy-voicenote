@@ -88,6 +88,13 @@ The panel displays read-only prerequisite checks and discloses the locations
 Voice Notes can write. In particular, Voice Notes does not require a Voxtype
 profile and does not depend on Voxtype's global `file_mode`.
 
+Targets must be absent or regular files; directories, FIFOs, devices, sockets,
+and other special files are rejected both when selected and again before an
+append. The append descriptor is also opened nonblocking so a path replacement
+cannot strand the detached finalizer. Recent-note previews read at most 64 KiB
+from the target and cap each displayed line at 4 KiB before state is serialized
+for the panel.
+
 ## Use
 
 - Left-click the microphone button to open the panel.

@@ -250,6 +250,28 @@ wait_for_processing false
 printf '%s\n' '[]safe fallback' >> "$test_root/expected"
 cmp -s "$test_root/expected" "$test_home/notes/inbox.md"
 
+# The target is revalidated by the detached finalizer. Replacing a regular
+# target with a FIFO after recording starts fails promptly instead of blocking
+# forever while opening the append descriptor.
+fifo_target="$test_home/notes/finalizer-fifo.md"
+run_notes target "$fifo_target" >/dev/null
+printf 'must not reach the FIFO\n' > "$test_root/next-transcription"
+run_notes record start
+rm -- "$fifo_target"
+mkfifo "$fifo_target"
+run_notes record stop
+if ! wait_for_processing false; then
+  timeout 1 cat "$fifo_target" >/dev/null || true
+  printf 'finalizer blocked while opening a FIFO target\n' >&2
+  exit 1
+fi
+wait_for_phase error
+[[ $(jq -r .pipelineError < <(run_notes state 5)) == *'Could not append'* ]]
+rm -- "$fifo_target"
+run_notes target "$test_home/notes/inbox.md" >/dev/null
+run_notes acknowledge
+[[ $(jq -r .phase < <(run_notes state 5)) == idle ]]
+
 # Structurally malformed templates are rejected before recording starts.
 if run_notes template '{date:%Y {text}' >/dev/null 2>&1; then
   printf 'expected malformed timestamp token to fail\n' >&2

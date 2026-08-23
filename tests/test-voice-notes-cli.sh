@@ -52,6 +52,26 @@ printf 'three\nfour\n' > "$test_root/expected-recent"
 run_notes recent 2 > "$test_root/actual-recent"
 cmp -s "$test_root/expected-recent" "$test_root/actual-recent"
 
+# Existing special files are never accepted as append targets.
+fifo_target="$test_home/notes/not-a-regular-file"
+mkfifo "$fifo_target"
+if run_notes target "$fifo_target" >/dev/null 2>&1; then
+  printf 'expected FIFO target to be rejected\n' >&2
+  exit 1
+fi
+[[ $(run_notes target) == "$target" ]]
+rm -- "$fifo_target"
+
+# Recent-note output is bounded before it reaches state JSON and QML.
+head -c 200000 /dev/zero | tr '\0' x > "$target"
+printf '\n' >> "$target"
+run_notes recent 1 > "$test_root/large-recent"
+(( $(wc -c < "$test_root/large-recent") < 5000 ))
+grep -Fq 'exceeds preview limit' "$test_root/large-recent"
+run_notes state 1 > "$test_root/large-state"
+(( $(wc -c < "$test_root/large-state") < 20000 ))
+[[ $(jq -r '.recent | length' "$test_root/large-state") == 1 ]]
+
 run_notes prefix '* ' >/dev/null
 [[ $(run_notes prefix) == '* ' ]]
 [[ $(run_notes template) == '* {text}' ]]

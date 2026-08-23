@@ -26,6 +26,8 @@ DEFAULT_TEMPLATE='- [ ] {text}'
 DEFAULT_DATE_FORMAT='%Y-%m-%d'
 DEFAULT_DATETIME_FORMAT='%Y-%m-%d %H:%M'
 DEFAULT_BINDING=''
+RECENT_INPUT_BYTE_LIMIT=65536
+RECENT_LINE_BYTE_LIMIT=4096
 CAPTURE_SUBMAP='voice-notes-shortcut-capture'
 BINDING_CONFLICT=''
 
@@ -263,6 +265,23 @@ expand_path() {
     '~/'*) value="$HOME/${value#\~/}" ;;
   esac
   realpath -m -- "$value"
+}
+
+target_is_regular_or_missing() {
+  local target=$1
+  if [[ -e $target || -L $target ]]; then
+    [[ -f $target ]]
+  else
+    return 0
+  fi
+}
+
+target_is_appendable() {
+  local target=$1 parent
+  parent=$(dirname -- "$target")
+  [[ -d $parent && -w $parent ]] || return 1
+  target_is_regular_or_missing "$target" || return 1
+  [[ ! -e $target || -w $target ]]
 }
 
 validate_count() {
@@ -693,6 +712,8 @@ set_target() {
 
   target=$(expand_path "$1")
   [[ ! -d $target ]] || die "target is a directory: $target"
+  target_is_regular_or_missing "$target" \
+    || die "target is not a regular file: $target"
   parent=$(dirname -- "$target")
   [[ -d $parent ]] || die "target directory does not exist: $parent"
 
@@ -796,13 +817,46 @@ show_state() {
 }
 
 recent_notes() {
-  local count target
+  local count target file_size skip=0 truncated=false
   [[ $# -le 1 ]] || die 'recent expects at most one count'
   count=$(validate_count "${1:-5}")
   target=$(read_target)
   [[ -f $target ]] || return 0
   [[ -r $target ]] || die "target is not readable: $target"
-  tail -n "$count" -- "$target"
+  file_size=$(stat -Lc '%s' -- "$target") \
+    || die "could not inspect target size: $target"
+  if (( file_size > RECENT_INPUT_BYTE_LIMIT )); then
+    truncated=true
+    skip=$((file_size - RECENT_INPUT_BYTE_LIMIT))
+  fi
+
+  # Bound the bytes read before line processing or JSON serialization. If the
+  # chunk starts in the middle of a line, omit that partial line; an oversized
+  # final line is represented by a fixed-size placeholder instead.
+  LC_ALL=C dd if="$target" iflag=nonblock,skip_bytes,count_bytes \
+      skip="$skip" count="$RECENT_INPUT_BYTE_LIMIT" status=none \
+    | LC_ALL=C awk \
+      -v count="$count" \
+      -v line_limit="$RECENT_LINE_BYTE_LIMIT" \
+      -v truncated="$truncated" '
+        NR == 1 && truncated == "true" { next }
+        {
+          line = $0
+          if (length(line) > line_limit)
+            line = substr(line, 1, line_limit) "... [truncated]"
+          notes[seen % count] = line
+          seen++
+        }
+        END {
+          if (seen == 0 && truncated == "true") {
+            print "[Latest note omitted: exceeds preview limit]"
+            exit
+          }
+          start = seen > count ? seen - count : 0
+          for (i = start; i < seen; i++)
+            print notes[i % count]
+        }
+      '
 }
 
 add_doctor_check() {
@@ -848,11 +902,14 @@ doctor_json() {
       "Voxtype is not installed."
   fi
 
-  if [[ -d $parent && -w $parent && ! -d $target && ( ! -e $target || -w $target ) ]]; then
+  if target_is_appendable "$target"; then
     add_doctor_check target "Target file writable" true true "$target"
   elif [[ ! -d $parent ]]; then
     add_doctor_check target "Target file writable" false true \
       "Target directory does not exist: $parent"
+  elif ! target_is_regular_or_missing "$target"; then
+    add_doctor_check target "Target file writable" false true \
+      "Target is not a regular file: $target"
   else
     add_doctor_check target "Target file writable" false true \
       "Target is not writable: $target"
@@ -986,17 +1043,23 @@ format_file_with_template() {
 }
 
 append_payload_unlocked() {
-  local payload=$1 target=$2 parent last_byte=""
-  parent=$(dirname -- "$target")
-  [[ -d $parent && -w $parent ]] || return 1
-  [[ ! -d $target && ( ! -e $target || -w $target ) ]] || return 1
+  local payload=$1 target=$2 size last_byte=""
+  target_is_appendable "$target" || return 1
 
-  exec 8>> "$target"
-  if [[ -s $target ]]; then
-    last_byte=$(tail -c 1 -- "$target" | od -An -tuC | tr -d '[:space:]')
-    [[ $last_byte == 10 ]] || printf '\n' >&8
+  size=$(stat -Lc '%s' -- "$target") || return 1
+  if (( size > 0 )); then
+    last_byte=$(dd if="$target" iflag=nonblock,skip_bytes,count_bytes \
+      skip="$((size - 1))" count=1 status=none \
+      | od -An -tuC | tr -d '[:space:]')
   fi
-  cat -- "$payload" >&8
+
+  # O_NONBLOCK closes the small validation/open race: even if the selected
+  # path is replaced by a FIFO after the regular-file check, opening the append
+  # destination fails promptly rather than stranding the detached finalizer.
+  {
+    [[ -z $last_byte || $last_byte == 10 ]] || printf '\n'
+    cat -- "$payload"
+  } | dd of="$target" oflag=append,nonblock conv=notrunc status=none
 }
 
 append_payload() {
@@ -1120,8 +1183,9 @@ record_start() {
   parent=$(dirname -- "$target")
 
   [[ -d $parent ]] || die "target directory does not exist: $parent"
-  [[ ! -d $target ]] || die "target is a directory: $target"
-  [[ -w $parent && ( ! -e $target || -w $target ) ]] || die "target is not writable: $target"
+  target_is_regular_or_missing "$target" \
+    || die "target is not a regular file: $target"
+  target_is_appendable "$target" || die "target is not writable: $target"
   mkdir -p -- "$CAPTURE_DIR"
   chmod 700 "$CAPTURE_DIR"
   capture=$(mktemp "$CAPTURE_DIR/capture.XXXXXX.txt")
