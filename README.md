@@ -1,0 +1,203 @@
+# Voice Notes for Omarchy
+
+A compact Omarchy bar plugin for a file-backed voice-note inbox.
+
+- Set the active target file and per-line output template.
+- Start fresh installations with `- [ ] {text}` for Markdown checklist notes.
+- Set the push-to-talk recording keybinding from the panel.
+- Preview the most recent notes as literal plain text.
+- Choose how many recent notes to show.
+- Open the target in the editor selected through Omarchy.
+- Keep ordinary `F9` cursor dictation separate from voice-note capture.
+- Show a Material Design comment-quote glyph while idle and a theme-defined urgent voicemail glyph
+  while a voice note is recording.
+
+## Current requirements
+
+- Omarchy Quattro
+- An editor selected through `omarchy default editor`
+- A running Voxtype transcription engine
+- `jq` and `flock`, both available in the normal Omarchy environment
+
+The plugin checks these prerequisites in its panel. Its `voice-notes` and
+`live-edit` helpers are bundled and run directly from the installed plugin, so
+they do not need to be present on `PATH`.
+
+## Install
+
+The complete plugin installs through Omarchy without an install hook:
+
+```sh
+omarchy plugin add https://github.com/pjgeutjens/omarchy-voicenote.git --enable --yes
+```
+
+Omarchy clones, validates, and enables the plugin. Voice Notes does not install
+packages, create command links, or modify Voxtype or Hyprland during that flow.
+Choosing a recording keybinding later is the explicit action that installs its
+managed Hyprland integration.
+
+Update an installed copy with:
+
+```sh
+omarchy plugin update io.github.pjgeutjens.voicenotes
+```
+
+### Optional terminal commands
+
+The plugin works without global commands. To additionally make `voice-notes`
+and the general-purpose `live-edit` command available under `~/.local/bin`, run:
+
+```sh
+~/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes/bin/install-cli
+```
+
+Existing command names are never replaced silently. In an interactive terminal,
+the installer offers to back up a collision; in automation it refuses unless
+the explicit `--replace` option is supplied. Before removing the plugin, remove
+the owned links and restore any backups with:
+
+```sh
+~/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes/bin/uninstall-cli
+```
+
+## Local development installation
+
+To validate a working tree without installing from GitHub:
+
+```sh
+./scripts/install-local.sh
+```
+
+The local installer validates and copies the complete self-contained plugin into
+`~/.config/omarchy/plugins`, then enables it on the right side of the bar. Pass
+`--cli` to explicitly request terminal command links, or `--replace-cli` after
+reviewing a reported collision. It does not overwrite the user's existing target
+or line template and never modifies Voxtype configuration. A fresh install does
+not modify Hyprland either.
+
+## Capture ownership
+
+Voxtype never receives the selected inbox path. Each recording goes to a
+private file under `~/.local/state/voice-notes/captures`; after Voxtype returns
+to idle, Voice Notes applies the configured line template and serializes an
+append to the selected target. Failed captures are retained with a visible
+error instead of being discarded or overwriting the target.
+
+The panel displays read-only prerequisite checks and discloses the locations
+Voice Notes can write. In particular, Voice Notes does not require a Voxtype
+profile and does not depend on Voxtype's global `file_mode`.
+
+## Use
+
+- Left-click the microphone button to open the panel.
+- Right-click the button to open the target in the configured Omarchy editor.
+- Middle-click to refresh.
+- In the panel, press `O` to open, `R` to refresh, `T` to edit the target, or
+  `P` to edit the line template. Press `B` to record a new keybinding. Press
+  `?` or click `? about` in the footer to toggle About and permissions.
+- Target and line-template edits save on Enter or when focus leaves the field; Escape
+  restores the previous value.
+- While editing the target, Shift+Enter opens Omarchy's native desktop file
+  selector. Choosing a file makes it the active target; cancelling changes nothing.
+- After opening from the bar, `j`/`k` or Up/Down immediately move between the
+  target, line template, recording keybinding, recent count, open-file row, and About. Enter
+  edits or opens; on Recent Notes it toggles the note list. `h`/`l` adjust the
+  recent count, up to 10. The disclosure control beside the count also shows or
+  hides the list, and that choice is remembered. If the selected notes do not
+  fit, only the Recent Notes body scrolls; the surrounding controls remain in
+  place.
+- Select the recording-keybinding row and press the desired chord once. It saves
+  immediately; Escape cancels. During capture, a temporary Hyprland submap
+  prevents the chord from also triggering an existing global action.
+- Choose Clear beside an active keybinding, or focus its row and press `X`, to
+  return Voice Notes to the unbound state.
+- Unmodified function keys and modified letter, number, navigation, or function
+  keys are accepted. A fresh install remains unbound until the user chooses one.
+- If a chord is occupied, Voice Notes identifies the existing action and asks
+  whether to cancel or override it. Cancel is selected by default. Override is
+  reversible: the original owner's configuration is not edited, and its action
+  returns when the Voice Notes keybinding changes.
+- The generated bindings file is replaced rather than appended on every panel
+  change. Consequently, a previous `hl.unbind` cannot trail behind after moving
+  Voice Notes to another keybinding.
+- `voice-notes binding --clear` returns the plugin to its unbound state and
+  restores any action that its previous keybinding temporarily overrode.
+- Hold the configured recording keybinding to record a note with the current
+  target and line template.
+
+## Line templates
+
+Every line template must contain `{text}` exactly once. The template is applied
+independently to each non-empty transcription line:
+
+| Template | Result |
+| --- | --- |
+| `{text}` | Plain dictated text |
+| `- [ ] {text}` | Markdown checklist item |
+| `{text} #inbox` | Text with a trailing tag |
+| `> {text}` | Markdown quote |
+| `[{date}] {text}` | Date-prefixed note |
+| `{datetime:%Y-%m-%dT%H:%M} {text}` | Custom GNU `date` format |
+
+`{date}` defaults to `%Y-%m-%d`; `{datetime}` defaults to
+`%Y-%m-%d %H:%M`. Their timestamp is captured when recording starts. A custom
+format that errors, is empty, or produces control characters is omitted without
+discarding the dictated text. Existing pre-0.6 line-prefix state is migrated to
+`<old prefix>{text}`, preserving its output.
+
+Voice Notes asks Omarchy which editor the user selected. GUI editors such as
+Visual Studio Code open normally and retain their native file-watching behavior.
+When Neovim is selected, Voice Notes launches the user's normal Neovim through
+the bundled `live-edit` adapter, which adds only safe external-append
+reconciliation. Neovim remains in control of configuration, layout, Markdown
+presentation, navigation, editing, saving, and closing; Voice Notes does not
+install or modify Neovim configuration.
+
+`voice-notes open-bindings` remains available as a CLI-only diagnostic escape
+hatch. The panel intentionally does not offer direct editing of its generated
+bindings file.
+
+## Dependencies and permissions
+
+Voice Notes requires Omarchy Quattro, a ready Voxtype transcription engine,
+`jq`, and `flock`. Neovim is needed only when it is the selected editor. The
+plugin installs no packages, requires no privileged access or secrets, makes no
+network requests, and starts no persistent daemon. A short-lived background
+finalizer waits for each stopped recording to finish transcribing.
+
+The panel discloses the files Voice Notes may write. A fresh installation writes
+only under `~/.local/state/voice-notes` when initialized. Recording appends to
+the chosen target. Choosing a keybinding explicitly creates
+`~/.config/hypr/voice-notes-bindings.lua` and adds one loader statement to
+`~/.config/hypr/bindings.lua`; it does not modify Voxtype configuration.
+
+## Remove
+
+Before removing the plugin, remove its managed Hyprland integration while the
+bundled helper is still available:
+
+```sh
+plugin="$HOME/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes"
+"$plugin/bin/voice-notes" binding --remove-integration
+"$plugin/bin/uninstall-cli"
+omarchy plugin remove io.github.pjgeutjens.voicenotes
+```
+
+The cleanup removes only the recognized Voice Notes binding file, its exact
+loader lines, and Voice Notes-owned optional CLI links. It refuses to delete an
+unrecognized replacement file. The target file and
+`~/.local/state/voice-notes` are preserved so notes, preferences, and failed
+captures are not silently discarded.
+
+## Display boundary
+
+Recent notes are rendered only in plugin-owned `Text.PlainText` elements. Raw
+note text, paths, line templates, or errors are never passed into shared Omarchy
+hero/meta or tooltip sinks, which may interpret markup and do not expose their
+text mode to plugins.
+
+## Validate
+
+```sh
+./scripts/validate.sh
+```

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: uninstall-cli
+
+Remove Voice Notes-owned command links from ~/.local/bin and restore any
+entries that install-cli backed up.
+EOF
+}
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  usage
+  exit 0
+fi
+(( $# == 0 )) || { usage >&2; exit 2; }
+
+executable=$(realpath -- "${BASH_SOURCE[0]}")
+plugin_root=$(cd -- "$(dirname -- "$executable")/.." && pwd)
+bin_dir=${VOICE_NOTES_CLI_DIR:-"$HOME/.local/bin"}
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/voice-notes/cli-links"
+commands=(voice-notes live-edit)
+
+for name in "${commands[@]}"; do
+  source_path="$plugin_root/bin/$name"
+  destination="$bin_dir/$name"
+  state_file="$state_dir/$name.backup"
+
+  if [[ -L $destination ]] \
+      && [[ $(realpath -m -- "$destination") == $(realpath -m -- "$source_path") ]]; then
+    rm -- "$destination"
+    printf 'Removed Voice Notes link %s\n' "$destination"
+  elif [[ -e $destination || -L $destination ]]; then
+    printf 'Leaving non-Voice-Notes command untouched: %s\n' "$destination" >&2
+  fi
+
+  if [[ -f $state_file ]]; then
+    IFS= read -r backup < "$state_file" || true
+    if [[ -n ${backup:-} && -e $backup ]]; then
+      if [[ ! -e $destination && ! -L $destination ]]; then
+        mv -- "$backup" "$destination"
+        printf 'Restored %s from %s\n' "$destination" "$backup"
+        rm -- "$state_file"
+      else
+        printf 'Backup remains at %s because %s is occupied.\n' "$backup" "$destination" >&2
+      fi
+    else
+      rm -- "$state_file"
+    fi
+  fi
+done
+
+if [[ -d $state_dir ]] && ! find "$state_dir" -mindepth 1 -print -quit | grep -q .; then
+  rmdir -- "$state_dir"
+fi

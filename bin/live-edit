@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: live-edit [FILE]
+
+Open FILE in the user's normal Neovim setup with safe reconciliation for
+external append-only changes. Defaults to ~/notes/inbox.md.
+
+Neovim remains in control of layout, display, modes, editing, and closing.
+EOF
+}
+
+if [[ ${1:-} == "-h" || ${1:-} == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if (( $# > 1 )); then
+  usage >&2
+  exit 2
+fi
+
+executable=$(realpath -- "${BASH_SOURCE[0]}")
+plugin_root=$(cd -- "$(dirname -- "$executable")/.." && pwd)
+target=${1:-"$HOME/notes/inbox.md"}
+case "$target" in
+  "~/"*) target="$HOME/${target#\~/}" ;;
+esac
+
+if [[ -d $target ]]; then
+  printf 'live-edit: expected a file, got a directory: %s\n' "$target" >&2
+  exit 2
+fi
+
+if ! command -v nvim >/dev/null 2>&1; then
+  printf 'live-edit: nvim is not installed\n' >&2
+  exit 127
+fi
+
+plugin="$plugin_root/share/live-edit/plugin/live-edit.lua"
+if [[ ! -f $plugin ]]; then
+  printf 'live-edit: plugin not found: %s\n' "$plugin" >&2
+  exit 1
+fi
+
+export LIVE_EDIT_PLUGIN="$plugin"
+exec nvim --cmd 'lua dofile(vim.env.LIVE_EDIT_PLUGIN)' -- "$target"

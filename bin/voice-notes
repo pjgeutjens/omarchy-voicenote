@@ -1,0 +1,1138 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+VOICE_NOTES_EXECUTABLE=$(realpath -- "${BASH_SOURCE[0]}")
+BIN_DIR=$(dirname -- "$VOICE_NOTES_EXECUTABLE")
+LIVE_EDIT_EXECUTABLE="$BIN_DIR/live-edit"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/voice-notes"
+TARGET_FILE="$STATE_DIR/target"
+PREFIX_FILE="$STATE_DIR/prefix"
+TEMPLATE_FILE="$STATE_DIR/template"
+RECORDING_STATE_FILE="$STATE_DIR/recording"
+PROCESSING_STATE_FILE="$STATE_DIR/processing"
+ACTIVE_CAPTURE_FILE="$STATE_DIR/active-capture"
+LAST_PIPELINE_ERROR_FILE="$STATE_DIR/last-pipeline-error"
+CAPTURE_DIR="$STATE_DIR/captures"
+APPEND_LOCK_FILE="$STATE_DIR/append.lock"
+BINDING_FILE="$STATE_DIR/binding"
+BINDING_OVERRIDE_FILE="$STATE_DIR/binding-override"
+HYPR_BINDING_FILE="$HOME/.config/hypr/voice-notes-bindings.lua"
+HYPR_USER_BINDINGS="$HOME/.config/hypr/bindings.lua"
+DEFAULT_TARGET="$HOME/notes/inbox.md"
+DEFAULT_TEMPLATE='- [ ] {text}'
+DEFAULT_DATE_FORMAT='%Y-%m-%d'
+DEFAULT_DATETIME_FORMAT='%Y-%m-%d %H:%M'
+DEFAULT_BINDING=''
+CAPTURE_SUBMAP='voice-notes-shortcut-capture'
+BINDING_CONFLICT=''
+
+lua_string_escape() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '%s' "$value"
+}
+
+managed_binding_command() {
+  local action=$1 value
+  printf -v value '%q record %s' "$VOICE_NOTES_EXECUTABLE" "$action"
+  lua_string_escape "$value"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  voice-notes init
+  voice-notes doctor
+  voice-notes show
+  voice-notes state [COUNT]
+  voice-notes recent [COUNT]
+  voice-notes target [FILE]
+  voice-notes pick-target
+  voice-notes template [TEXT]
+  voice-notes binding [KEYS]
+  voice-notes binding --override KEYS
+  voice-notes binding --clear
+  voice-notes binding --remove-integration
+  voice-notes record start|stop|cancel
+  voice-notes open [default|live-edit|omawrite]
+  voice-notes launch
+  voice-notes open-bindings
+
+Voice Notes gives Voxtype a private capture file, then applies the configured
+line template and appends the result to the selected target itself. It does not
+modify Voxtype configuration.
+EOF
+}
+
+die() {
+  printf 'voice-notes: %s\n' "$*" >&2
+  exit 1
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+}
+
+write_state() {
+  local name=$1
+  local value=$2
+  local tmp
+
+  ensure_state_dir
+  tmp=$(mktemp "$STATE_DIR/.${name}.XXXXXX")
+  chmod 600 "$tmp"
+  printf '%s\n' "$value" > "$tmp"
+  mv -f "$tmp" "$STATE_DIR/$name"
+}
+
+read_target() {
+  if [[ -f $TARGET_FILE ]]; then
+    IFS= read -r REPLY < "$TARGET_FILE" || true
+    printf '%s' "$REPLY"
+  else
+    printf '%s' "$DEFAULT_TARGET"
+  fi
+}
+
+read_template() {
+  if [[ -f $TEMPLATE_FILE ]]; then
+    IFS= read -r REPLY < "$TEMPLATE_FILE" || true
+    printf '%s' "$REPLY"
+  elif [[ -f $PREFIX_FILE ]]; then
+    IFS= read -r REPLY < "$PREFIX_FILE" || true
+    printf '%s{text}' "$REPLY"
+  else
+    printf '%s' "$DEFAULT_TEMPLATE"
+  fi
+}
+
+expand_path() {
+  local value=$1
+  case $value in
+    '~') value=$HOME ;;
+    '~/'*) value="$HOME/${value#\~/}" ;;
+  esac
+  realpath -m -- "$value"
+}
+
+validate_count() {
+  local value=${1:-5}
+  [[ $value =~ ^[0-9]+$ ]] || die 'count must be an integer from 1 to 50'
+  (( value >= 1 && value <= 50 )) || die 'count must be an integer from 1 to 50'
+  printf '%s' "$value"
+}
+
+init_state() {
+  ensure_state_dir
+  [[ -f $TARGET_FILE ]] || write_state target "$DEFAULT_TARGET"
+  [[ -f $TEMPLATE_FILE ]] || write_state template "$(read_template)"
+  [[ -f $RECORDING_STATE_FILE ]] || write_state recording 0
+  [[ -f $PROCESSING_STATE_FILE ]] || write_state processing 0
+  [[ -f $BINDING_FILE ]] || write_state binding "$DEFAULT_BINDING"
+  [[ -f $BINDING_OVERRIDE_FILE ]] || write_state binding-override 0
+}
+
+read_boolean_state() {
+  local file=$1 value=0
+  if [[ -f $file ]]; then
+    IFS= read -r value < "$file" || true
+  fi
+  [[ $value == 1 ]]
+}
+
+is_recording() {
+  read_boolean_state "$RECORDING_STATE_FILE"
+}
+
+is_processing() {
+  read_boolean_state "$PROCESSING_STATE_FILE"
+}
+
+read_pipeline_error() {
+  if [[ -f $LAST_PIPELINE_ERROR_FILE ]]; then
+    IFS= read -r REPLY < "$LAST_PIPELINE_ERROR_FILE" || true
+    printf '%s' "$REPLY"
+  fi
+}
+
+clear_pipeline_error() {
+  rm -f -- "$LAST_PIPELINE_ERROR_FILE"
+}
+
+write_pipeline_error() {
+  write_state last-pipeline-error "$1"
+}
+
+capture_is_owned() {
+  local capture=$1
+  [[ $capture == "$CAPTURE_DIR"/capture.*.txt && $capture != *$'\n'* ]]
+}
+
+read_active_capture() {
+  local capture=""
+  if [[ -f $ACTIVE_CAPTURE_FILE ]]; then
+    IFS= read -r capture < "$ACTIVE_CAPTURE_FILE" || true
+  fi
+  [[ -n $capture ]] || return 1
+  capture_is_owned "$capture" || die 'active capture state contains an unsafe path'
+  printf '%s' "$capture"
+}
+
+read_binding() {
+  if [[ -f $BINDING_FILE ]]; then
+    IFS= read -r REPLY < "$BINDING_FILE" || true
+    printf '%s' "$REPLY"
+  else
+    printf '%s' "$DEFAULT_BINDING"
+  fi
+}
+
+read_binding_override() {
+  local value=0
+  if [[ -f $BINDING_OVERRIDE_FILE ]]; then
+    IFS= read -r value < "$BINDING_OVERRIDE_FILE" || true
+  fi
+  [[ $value == 1 ]] && printf '1' || printf '0'
+}
+
+normalize_binding() {
+  local input=${1^^} raw part key="" modifier
+  local -a parts modifiers=()
+  local super=0 shift_key=0 ctrl=0 alt=0
+
+  input=${input//CONTROL/CTRL}
+  input=${input//META/SUPER}
+  input=${input//WIN/SUPER}
+  IFS='+' read -r -a parts <<< "$input"
+  ((${#parts[@]} > 0)) || die 'recording keybinding cannot be empty'
+
+  for raw in "${parts[@]}"; do
+    part=${raw#"${raw%%[![:space:]]*}"}
+    part=${part%"${part##*[![:space:]]}"}
+    [[ -n $part ]] || die 'use a keybinding such as SHIFT + F9'
+    case $part in
+      SUPER) ((super == 0)) || die 'SUPER appears more than once'; super=1 ;;
+      SHIFT) ((shift_key == 0)) || die 'SHIFT appears more than once'; shift_key=1 ;;
+      CTRL) ((ctrl == 0)) || die 'CTRL appears more than once'; ctrl=1 ;;
+      ALT) ((alt == 0)) || die 'ALT appears more than once'; alt=1 ;;
+      *)
+        [[ -z $key ]] || die 'recording keybinding must contain exactly one key'
+        [[ $part =~ ^[A-Z0-9][A-Z0-9_]*$ ]] || die "unsupported keybinding key: $part"
+        key=$part
+        ;;
+    esac
+  done
+  [[ -n $key ]] || die 'recording keybinding must contain a key'
+
+  ((super)) && modifiers+=(SUPER)
+  ((shift_key)) && modifiers+=(SHIFT)
+  ((ctrl)) && modifiers+=(CTRL)
+  ((alt)) && modifiers+=(ALT)
+  BINDING_KEY=$key
+  BINDING_MODMASK=$((super * 64 + shift_key + ctrl * 4 + alt * 8))
+  if ((${#modifiers[@]})); then
+    local joined
+    printf -v joined ' %s +' "${modifiers[@]}"
+    NORMALIZED_BINDING="${joined:1} $key"
+  else
+    NORMALIZED_BINDING=$key
+  fi
+}
+
+binding_conflicts() {
+  local conflict
+  command -v hyprctl >/dev/null 2>&1 || return 2
+  command -v jq >/dev/null 2>&1 || return 2
+  conflict=$(hyprctl binds -j 2>/dev/null | jq -r \
+    --arg key "$BINDING_KEY" \
+    --argjson mods "$BINDING_MODMASK" \
+    '[.[] | select(
+      ((.key // "") | ascii_upcase) == $key
+      and (.modmask // -1) == $mods
+      and (.description // "") != "Start voice-note dictation (push-to-talk)"
+      and (.description // "") != "Stop voice-note dictation (push-to-talk)"
+    )][0] |
+      if . == null then ""
+      elif (.description // "") != "" then .description
+      elif (.dispatcher // "") != "" then .dispatcher
+      else "another action"
+      end') \
+    || return 2
+  [[ -n $conflict ]] || return 1
+  BINDING_CONFLICT=$conflict
+}
+
+write_binding_config() {
+  local binding=$1 override=${2:-0} tmp start_command stop_command
+  start_command=$(managed_binding_command start)
+  stop_command=$(managed_binding_command stop)
+  mkdir -p -- "$(dirname -- "$HYPR_BINDING_FILE")"
+  tmp=$(mktemp "${HYPR_BINDING_FILE}.XXXXXX")
+  cat > "$tmp" <<'EOF'
+-- Managed by Voice Notes. Change this through the Omarchy widget.
+EOF
+  if [[ -n $binding ]]; then
+    if [[ $override == 1 ]]; then
+      cat >> "$tmp" <<EOF
+-- Reversible override: the original binding remains in its owner's config.
+hl.unbind("$binding")
+EOF
+    fi
+    cat >> "$tmp" <<EOF
+o.bind("$binding", "Start voice-note dictation (push-to-talk)", "$start_command")
+o.bind("$binding", "Stop voice-note dictation (push-to-talk)", "$stop_command", { release = true })
+EOF
+  else
+    printf '%s\n' '-- No recording keybinding is assigned. Choose one in the Voice Notes panel.' >> "$tmp"
+  fi
+
+  cat >> "$tmp" <<EOF
+-- The panel enters this submap while recording a new keybinding. Global binds
+-- are suspended, while unbound keys continue to the focused Quickshell panel.
+hl.define_submap("$CAPTURE_SUBMAP", function()
+  hl.bind("ESCAPE", hl.dsp.submap("reset"), {
+    description = "Cancel Voice Notes keybinding capture",
+    non_consuming = true,
+  })
+end)
+EOF
+  mv -f -- "$tmp" "$HYPR_BINDING_FILE"
+}
+
+install_binding_hook() {
+  local tmp backup
+  mkdir -p -- "$(dirname -- "$HYPR_USER_BINDINGS")"
+  touch -- "$HYPR_USER_BINDINGS"
+  grep -Fq 'hypr.voice-notes-bindings' "$HYPR_USER_BINDINGS" && return 0
+
+  backup="${HYPR_USER_BINDINGS}.bak.voice-notes"
+  cp -p -- "$HYPR_USER_BINDINGS" "$backup"
+  tmp=$(mktemp "${HYPR_USER_BINDINGS}.XXXXXX")
+  awk '
+    /voice-notes record (start|stop)/ { next }
+    /Hold Shift\+F9 to dictate a formatted note/ { next }
+    { print }
+  ' "$HYPR_USER_BINDINGS" > "$tmp"
+  printf '\n-- Voice Notes owns its configurable recording keybinding.\npcall(require, "hypr.voice-notes-bindings")\n' >> "$tmp"
+  mv -f -- "$tmp" "$HYPR_USER_BINDINGS"
+}
+
+reload_hyprland() {
+  local errors
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  hyprctl reload >/dev/null
+  errors=$(hyprctl configerrors)
+  if [[ -n $errors ]]; then
+    printf 'voice-notes: Hyprland rejected the keybinding: %s\n' "$errors" >&2
+    return 1
+  fi
+}
+
+install_binding() {
+  local binding override status chosen="" chosen_override=0
+  init_state
+  binding=$(read_binding)
+  override=$(read_binding_override)
+
+  if [[ -n $binding ]]; then
+    normalize_binding "$binding"
+    if [[ $override == 1 ]]; then
+      chosen=$NORMALIZED_BINDING
+      chosen_override=1
+    elif binding_conflicts; then
+      printf 'voice-notes: stored keybinding is now occupied; leaving Voice Notes unbound: %s (%s)\n' \
+        "$NORMALIZED_BINDING" "$BINDING_CONFLICT" >&2
+    else
+      status=$?
+      if ((status == 1)); then
+        chosen=$NORMALIZED_BINDING
+      else
+        printf 'voice-notes: could not safely inspect the stored keybinding; leaving Voice Notes unbound\n' >&2
+      fi
+    fi
+  fi
+
+  write_state binding "$chosen"
+  write_state binding-override "$chosen_override"
+
+  write_binding_config "$chosen" "$chosen_override"
+  install_binding_hook
+  reload_hyprland || die 'could not install the recording keybinding'
+  if [[ -n $chosen ]]; then
+    printf 'Recording keybinding: %s\n' "$chosen"
+  else
+    printf 'Recording keybinding: not assigned (choose one in the Voice Notes panel)\n'
+  fi
+}
+
+set_binding() {
+  local previous previous_override previous_config="" had_config=0
+  local status override=0 allow_override=0
+  if [[ ${1:-} == --override ]]; then
+    allow_override=1
+    shift
+  fi
+  [[ $# -eq 1 ]] || die 'binding expects one quoted keybinding such as SHIFT + F9'
+  init_state
+  previous=$(read_binding)
+  previous_override=$(read_binding_override)
+  normalize_binding "$1"
+  if binding_conflicts; then
+    if ((allow_override)); then
+      override=1
+    else
+      printf 'voice-notes: keybinding is already in use: %s (%s)\n' \
+        "$NORMALIZED_BINDING" "$BINDING_CONFLICT" >&2
+      exit 3
+    fi
+  else
+    status=$?
+    ((status == 1)) || die 'could not verify that the keybinding is free'
+    if [[ $NORMALIZED_BINDING == "$previous" && $previous_override == 1 ]]; then
+      override=1
+    fi
+  fi
+
+  install_binding_hook
+  if [[ -f $HYPR_BINDING_FILE ]]; then
+    previous_config=$(<"$HYPR_BINDING_FILE")
+    had_config=1
+  fi
+  write_state binding "$NORMALIZED_BINDING"
+  write_state binding-override "$override"
+  write_binding_config "$NORMALIZED_BINDING" "$override"
+
+  if ! reload_hyprland; then
+    write_state binding "$previous"
+    write_state binding-override "$previous_override"
+    if ((had_config)); then
+      printf '%s\n' "$previous_config" > "$HYPR_BINDING_FILE"
+    else
+      rm -f -- "$HYPR_BINDING_FILE"
+    fi
+    hyprctl reload >/dev/null 2>&1 || true
+    return 1
+  fi
+  if [[ $override == 1 ]]; then
+    printf 'Recording keybinding: %s (overrides the existing action while active)\n' "$NORMALIZED_BINDING"
+  else
+    printf 'Recording keybinding: %s\n' "$NORMALIZED_BINDING"
+  fi
+}
+
+clear_binding() {
+  local previous previous_override previous_config="" had_config=0
+  init_state
+  previous=$(read_binding)
+  previous_override=$(read_binding_override)
+  if [[ -f $HYPR_BINDING_FILE ]]; then
+    previous_config=$(<"$HYPR_BINDING_FILE")
+    had_config=1
+  fi
+
+  write_state binding ""
+  write_state binding-override 0
+  write_binding_config "" 0
+
+  if ! reload_hyprland; then
+    write_state binding "$previous"
+    write_state binding-override "$previous_override"
+    if ((had_config)); then
+      printf '%s\n' "$previous_config" > "$HYPR_BINDING_FILE"
+    else
+      rm -f -- "$HYPR_BINDING_FILE"
+    fi
+    hyprctl reload >/dev/null 2>&1 || true
+    return 1
+  fi
+  printf 'Recording keybinding: not assigned\n'
+}
+
+remove_binding_integration() {
+  local binding_backup="" user_backup="" user_tmp=""
+  local managed_header='-- Managed by Voice Notes. Change this through the Omarchy widget.'
+
+  init_state
+  is_recording && die 'stop or cancel the active recording before removing the Hyprland integration'
+  is_processing && die 'wait for the active transcription to finish before removing the Hyprland integration'
+
+  if [[ -e $HYPR_BINDING_FILE ]]; then
+    [[ -f $HYPR_BINDING_FILE ]] || die "managed binding path is not a regular file: $HYPR_BINDING_FILE"
+    grep -Fxq -- "$managed_header" "$HYPR_BINDING_FILE" \
+      || die "leaving an unrecognized binding file untouched: $HYPR_BINDING_FILE"
+    binding_backup=$(mktemp "${HYPR_BINDING_FILE}.remove.XXXXXX")
+    cp -p -- "$HYPR_BINDING_FILE" "$binding_backup"
+  fi
+
+  if [[ -f $HYPR_USER_BINDINGS ]]; then
+    user_backup=$(mktemp "${HYPR_USER_BINDINGS}.voice-notes-remove.XXXXXX")
+    cp -p -- "$HYPR_USER_BINDINGS" "$user_backup"
+    user_tmp=$(mktemp "${HYPR_USER_BINDINGS}.voice-notes-edit.XXXXXX")
+    awk '
+      $0 == "-- Voice Notes owns its configurable recording keybinding." { next }
+      $0 == "pcall(require, \"hypr.voice-notes-bindings\")" { next }
+      { print }
+    ' "$HYPR_USER_BINDINGS" > "$user_tmp"
+    chmod --reference="$HYPR_USER_BINDINGS" "$user_tmp"
+    mv -f -- "$user_tmp" "$HYPR_USER_BINDINGS"
+    user_tmp=""
+  fi
+
+  rm -f -- "$HYPR_BINDING_FILE"
+  if ! reload_hyprland; then
+    if [[ -n $binding_backup ]]; then
+      mv -f -- "$binding_backup" "$HYPR_BINDING_FILE"
+      binding_backup=""
+    fi
+    if [[ -n $user_backup ]]; then
+      mv -f -- "$user_backup" "$HYPR_USER_BINDINGS"
+      user_backup=""
+    fi
+    hyprctl reload >/dev/null 2>&1 || true
+    die 'could not remove the Hyprland integration cleanly; the previous files were restored'
+  fi
+
+  [[ -z $binding_backup ]] || rm -f -- "$binding_backup"
+  [[ -z $user_backup ]] || rm -f -- "$user_backup"
+  [[ -z $user_tmp ]] || rm -f -- "$user_tmp"
+  write_state binding ""
+  write_state binding-override 0
+  printf 'Removed the Voice Notes Hyprland integration. Target and saved state were preserved.\n'
+}
+
+set_target() {
+  local target parent
+  [[ $# -eq 1 ]] || die 'target expects exactly one file path'
+  [[ $1 != *$'\n'* ]] || die 'target cannot contain a newline'
+
+  target=$(expand_path "$1")
+  [[ ! -d $target ]] || die "target is a directory: $target"
+  parent=$(dirname -- "$target")
+  [[ -d $parent ]] || die "target directory does not exist: $parent"
+
+  write_state target "$target"
+  printf 'Target: %s\n' "$target"
+}
+
+pick_target() {
+  local picked status=0
+  command -v omarchy-file-select >/dev/null 2>&1 \
+    || die 'Omarchy file selector is not available'
+
+  picked=$(omarchy-file-select --title "Select Voice Notes target") || status=$?
+  case $status in
+    0)
+      [[ -n $picked ]] || return 0
+      set_target "$picked"
+      ;;
+    1) return 0 ;;
+    *) die 'the Omarchy file selector could not be opened' ;;
+  esac
+}
+
+validate_template() {
+  local value=$1 suffix remainder token custom_format before after
+  [[ $value != *$'\n'* ]] || die 'line template cannot contain a newline'
+  [[ $value == *'{text}'* ]] || die 'line template must contain {text}'
+  suffix=${value#*'{text}'}
+  [[ $suffix != *'{text}'* ]] || die 'line template must contain {text} exactly once'
+
+  remainder=$value
+  while [[ $remainder =~ \{(date|datetime)(:([^\{\}]*))?\} ]]; do
+    token=${BASH_REMATCH[0]}
+    custom_format=${BASH_REMATCH[3]:-}
+    if [[ ${BASH_REMATCH[2]:-} == : && -z $custom_format ]]; then
+      die "timestamp token has an empty format: $token"
+    fi
+    before=${remainder%%"$token"*}
+    after=${remainder#*"$token"}
+    remainder=$before$after
+  done
+  [[ $remainder != *'{date'* && $remainder != *'{datetime'* ]] \
+    || die 'timestamp tokens must be {date}, {datetime}, or include a format after a colon'
+}
+
+render_template_line() {
+  local template=$1 text=$2 epoch=$3 rendered token kind custom_format format stamp
+  local before after replacements=0
+  [[ $epoch =~ ^[0-9]+$ ]] || epoch=$(date +%s 2>/dev/null || printf '0')
+  validate_template "$template"
+  rendered=$template
+
+  while [[ $rendered =~ \{(date|datetime)(:([^\{\}]*))?\} ]]; do
+    token=${BASH_REMATCH[0]}
+    kind=${BASH_REMATCH[1]}
+    custom_format=${BASH_REMATCH[3]:-}
+    if [[ -n $custom_format ]]; then
+      format=$custom_format
+    elif [[ $kind == date ]]; then
+      format=$DEFAULT_DATE_FORMAT
+    else
+      format=$DEFAULT_DATETIME_FORMAT
+    fi
+    stamp=$(date --date="@$epoch" "+$format" 2>/dev/null || true)
+    if [[ -z $stamp || $stamp == *$'\n'* || $stamp == *$'\r'* || $stamp == *$'\t'* \
+        || $stamp == *'{date'* || $stamp == *'{datetime'* ]]; then
+      stamp=""
+    fi
+    before=${rendered%%"$token"*}
+    after=${rendered#*"$token"}
+    rendered=$before$stamp$after
+    ((++replacements <= 32)) || die 'line template contains too many timestamp tokens'
+  done
+
+  before=${rendered%%'{text}'*}
+  after=${rendered#*'{text}'}
+  printf '%s%s%s' "$before" "$text" "$after"
+}
+
+set_template() {
+  [[ $# -eq 1 ]] || die 'template expects exactly one quoted line-template argument'
+  validate_template "$1"
+  write_state template "$1"
+  printf 'Line template: %q\n' "$1"
+}
+
+# Compatibility for pre-0.6 callers during a rolling plugin reload.
+set_prefix() {
+  [[ $# -eq 1 ]] || die 'prefix expects exactly one quoted line-prefix argument'
+  [[ $1 != *$'\n'* ]] || die 'line prefix cannot contain a newline'
+  set_template "$1{text}"
+}
+
+show_state() {
+  local target template binding
+  target=$(read_target)
+  template=$(read_template)
+  validate_template "$template"
+  binding=$(read_binding)
+  printf 'Target: %s\nLine template: %q\nRecording keybinding: %s\n' "$target" "$template" "$binding"
+}
+
+recent_notes() {
+  local count target
+  [[ $# -le 1 ]] || die 'recent expects at most one count'
+  count=$(validate_count "${1:-5}")
+  target=$(read_target)
+  [[ -f $target ]] || return 0
+  [[ -r $target ]] || die "target is not readable: $target"
+  tail -n "$count" -- "$target"
+}
+
+add_doctor_check() {
+  local id=$1 label=$2 ok=$3 blocking=$4 detail=$5
+  jq -cn \
+    --arg id "$id" \
+    --arg label "$label" \
+    --argjson ok "$ok" \
+    --argjson blocking "$blocking" \
+    --arg detail "$detail" \
+    '{id: $id, label: $label, ok: $ok, blocking: $blocking, detail: $detail}' \
+    >> "$DOCTOR_CHECKS_FILE"
+}
+
+doctor_json() {
+  local target parent binding status_json="" status_class="" result editor editor_name
+  local start_command stop_command
+  command -v jq >/dev/null 2>&1 || die 'jq is required for doctor output'
+  target=$(read_target)
+  parent=$(dirname -- "$target")
+  binding=$(read_binding)
+  start_command=$(managed_binding_command start)
+  stop_command=$(managed_binding_command stop)
+  DOCTOR_CHECKS_FILE=$(mktemp "${TMPDIR:-/tmp}/voice-notes-doctor.XXXXXX")
+
+  if command -v voxtype >/dev/null 2>&1; then
+    add_doctor_check voxtype "Voxtype installed" true true "Found $(command -v voxtype)"
+    status_json=$(voxtype status --extended --format json 2>/dev/null || true)
+    status_class=$(jq -r '.class // empty' <<< "$status_json" 2>/dev/null || true)
+    case $status_class in
+      idle|recording|transcribing)
+        add_doctor_check transcription "Transcription engine ready" true true "Voxtype is $status_class"
+        ;;
+      *)
+        add_doctor_check transcription "Transcription engine ready" false true \
+          "Voxtype is not ready. Open Voxtype configuration or inspect its user service."
+        ;;
+    esac
+  else
+    add_doctor_check voxtype "Voxtype installed" false true \
+      "Install Voxtype from Omarchy before recording."
+    add_doctor_check transcription "Transcription engine ready" false true \
+      "Voxtype is not installed."
+  fi
+
+  if [[ -d $parent && -w $parent && ! -d $target && ( ! -e $target || -w $target ) ]]; then
+    add_doctor_check target "Target file writable" true true "$target"
+  elif [[ ! -d $parent ]]; then
+    add_doctor_check target "Target file writable" false true \
+      "Target directory does not exist: $parent"
+  else
+    add_doctor_check target "Target file writable" false true \
+      "Target is not writable: $target"
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    add_doctor_check append "Safe append support" true true "Found $(command -v flock)"
+  else
+    add_doctor_check append "Safe append support" false true \
+      "The flock command is required for serialized appends."
+  fi
+
+  if [[ -n $binding ]]; then
+    add_doctor_check keybinding "Recording keybinding" true true "$binding"
+  else
+    add_doctor_check keybinding "Recording keybinding" false true \
+      "Choose a keybinding in the Voice Notes panel."
+  fi
+
+  if [[ -n $binding && -f $HYPR_BINDING_FILE && -f $HYPR_USER_BINDINGS ]] \
+      && grep -Fq 'hypr.voice-notes-bindings' "$HYPR_USER_BINDINGS" \
+      && grep -Fq "$start_command" "$HYPR_BINDING_FILE" \
+      && grep -Fq "$stop_command" "$HYPR_BINDING_FILE"; then
+    add_doctor_check hyprland "Hyprland integration" true true \
+      "Voice Notes binding files are connected."
+  else
+    add_doctor_check hyprland "Hyprland integration" false true \
+      "Choose or reapply the recording keybinding to install the disclosed Hyprland integration."
+  fi
+
+  editor=$(default_editor)
+  editor_name=${editor##*/}
+  if ! command -v omarchy-launch-editor >/dev/null 2>&1; then
+    add_doctor_check editor "Default editor" false false \
+      "Recording works, but Omarchy's editor launcher is unavailable."
+  elif ! command -v "$editor" >/dev/null 2>&1; then
+    add_doctor_check editor "Default editor" false false \
+      "The configured editor is unavailable: $editor"
+  elif [[ $editor_name == nvim && ! -x $LIVE_EDIT_EXECUTABLE ]]; then
+    add_doctor_check editor "Default editor" false false \
+      "The bundled Neovim live-edit adapter is missing: $LIVE_EDIT_EXECUTABLE"
+  elif [[ $editor_name == nvim ]]; then
+    add_doctor_check editor "Default editor" true false \
+      "Neovim with the bundled live-edit adapter"
+  else
+    add_doctor_check editor "Default editor" true false \
+      "$editor through Omarchy's editor launcher"
+  fi
+
+  result=$(jq -sc \
+    --arg target "$target" \
+    --arg stateDir "$STATE_DIR" \
+    --arg bindingFile "$HYPR_BINDING_FILE" \
+    --arg userBindings "$HYPR_USER_BINDINGS" \
+    '{
+      ready: all(.[]; (.blocking | not) or .ok),
+      checks: .,
+      writes: [
+        {path: $target, when: "After a successful voice-note transcription"},
+        {path: $stateDir, when: "Voice Notes state, private captures, and error recovery"},
+        {path: $bindingFile, when: "When the user chooses or changes a keybinding"},
+        {path: $userBindings, when: "Once, after the user chooses a keybinding, to load the managed binding file"}
+      ],
+      assurance: "Voice Notes does not modify Voxtype configuration."
+    }' "$DOCTOR_CHECKS_FILE")
+  rm -f -- "$DOCTOR_CHECKS_FILE"
+  printf '%s\n' "$result"
+}
+
+state_json() {
+  local count target template legacy_prefix binding binding_override recent recording=false processing=false
+  local pipeline_error doctor
+  [[ $# -le 1 ]] || die 'state expects at most one count'
+  command -v jq >/dev/null 2>&1 || die 'jq is required for state output'
+  count=$(validate_count "${1:-5}")
+  target=$(read_target)
+  template=$(read_template)
+  legacy_prefix=${template%%'{text}'*}
+  binding=$(read_binding)
+  binding_override=$(read_binding_override)
+  recent=$(recent_notes "$count")
+  is_recording && recording=true
+  is_processing && processing=true
+  pipeline_error=$(read_pipeline_error)
+  doctor=$(doctor_json)
+
+  jq -cn \
+    --arg target "$target" \
+    --arg template "$template" \
+    --arg prefix "$legacy_prefix" \
+    --arg binding "$binding" \
+    --arg bindingOverride "$binding_override" \
+    --arg recent "$recent" \
+    --arg pipelineError "$pipeline_error" \
+    --argjson doctor "$doctor" \
+    --argjson count "$count" \
+    --argjson recording "$recording" \
+    --argjson processing "$processing" \
+    '{target: $target, template: $template, prefix: $prefix, binding: $binding,
+      bindingOverride: ($bindingOverride == "1"), count: $count,
+      recording: $recording, processing: $processing,
+      pipelineError: $pipelineError, doctor: $doctor,
+      recent: (if $recent == "" then [] else ($recent | split("\n")) end)}'
+}
+
+voxtype_status_class() {
+  local status
+  status=$(voxtype status --extended --format json 2>/dev/null || true)
+  jq -r '.class // empty' <<< "$status" 2>/dev/null || true
+}
+
+format_file_with_template() {
+  local source=$1 template=$2 epoch=$3 destination=$4 line
+  validate_template "$template"
+  : > "$destination"
+  chmod 600 "$destination"
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ -n $line ]]; then
+      render_template_line "$template" "$line" "$epoch" >> "$destination"
+      printf '\n' >> "$destination"
+    else
+      printf '\n' >> "$destination"
+    fi
+  done < "$source"
+}
+
+append_payload() {
+  local payload=$1 target=$2 parent last_byte=""
+  parent=$(dirname -- "$target")
+  [[ -d $parent && -w $parent ]] || return 1
+  [[ ! -d $target && ( ! -e $target || -w $target ) ]] || return 1
+
+  (
+    flock -x 9
+    exec 8>> "$target"
+    if [[ -s $target ]]; then
+      last_byte=$(tail -c 1 -- "$target" | od -An -tuC | tr -d '[:space:]')
+      [[ $last_byte == 10 ]] || printf '\n' >&8
+    fi
+    cat -- "$payload" >&8
+  ) 9> "$APPEND_LOCK_FILE"
+}
+
+cleanup_capture() {
+  local capture=$1
+  rm -f -- "$capture" "$capture.template" "$capture.prefix" "$capture.epoch" \
+    "$capture.target" "$capture.formatted"
+}
+
+finalize_failure() {
+  local capture=$1 message=$2
+  write_pipeline_error "$message Capture retained at $capture"
+  write_state recording 0
+  write_state processing 0
+  return 1
+}
+
+finalize_capture() {
+  local capture=$1 target template epoch payload status_class="" attempt
+  local attempts=${VOICE_NOTES_FINALIZE_ATTEMPTS:-480}
+  local interval=${VOICE_NOTES_FINALIZE_INTERVAL:-0.25}
+  capture_is_owned "$capture" || die 'finalize received an unsafe capture path'
+  [[ $attempts =~ ^[1-9][0-9]*$ ]] || die 'VOICE_NOTES_FINALIZE_ATTEMPTS must be a positive integer'
+  [[ -f $capture.target && ( -f $capture.template || -f $capture.prefix ) ]] \
+    || finalize_failure "$capture" 'Capture metadata is incomplete.'
+  IFS= read -r target < "$capture.target" || true
+  if [[ -f $capture.template ]]; then
+    IFS= read -r template < "$capture.template" || true
+  else
+    IFS= read -r template < "$capture.prefix" || true
+    template+='{text}'
+  fi
+  if [[ -f $capture.epoch ]]; then
+    IFS= read -r epoch < "$capture.epoch" || true
+  else
+    epoch=$(date +%s)
+  fi
+
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    status_class=$(voxtype_status_class)
+    if [[ $status_class == idle && -s $capture ]]; then
+      break
+    fi
+    if [[ $status_class == stopped ]]; then
+      finalize_failure "$capture" 'Voxtype stopped before the note could be finalized.'
+      return 1
+    fi
+    sleep "$interval"
+  done
+
+  if [[ $status_class != idle || ! -s $capture ]]; then
+    finalize_failure "$capture" 'No completed transcription arrived before the finalization timeout.'
+    return 1
+  fi
+
+  payload="$capture.formatted"
+  if ! (format_file_with_template "$capture" "$template" "$epoch" "$payload"); then
+    finalize_failure "$capture" 'Could not apply the saved line template.'
+    return 1
+  fi
+  if ! append_payload "$payload" "$target"; then
+    finalize_failure "$capture" "Could not append the completed transcription to $target."
+    return 1
+  fi
+
+  cleanup_capture "$capture"
+  clear_pipeline_error
+  write_state recording 0
+  write_state processing 0
+}
+
+record_start() {
+  local target template parent capture doctor first_failure
+  init_state
+  if is_recording; then
+    die 'a voice-note recording is already active'
+  fi
+  if is_processing; then
+    die 'the previous voice note is still being transcribed'
+  fi
+  doctor=$(doctor_json)
+  if ! jq -e '.ready == true' <<< "$doctor" >/dev/null; then
+    first_failure=$(jq -r '[.checks[] | select(.blocking and (.ok | not))][0]
+      | "\(.label): \(.detail)"' <<< "$doctor")
+    die "setup is incomplete: $first_failure"
+  fi
+  target=$(read_target)
+  template=$(read_template)
+  validate_template "$template"
+  parent=$(dirname -- "$target")
+
+  [[ -d $parent ]] || die "target directory does not exist: $parent"
+  [[ ! -d $target ]] || die "target is a directory: $target"
+  [[ -w $parent && ( ! -e $target || -w $target ) ]] || die "target is not writable: $target"
+  mkdir -p -- "$CAPTURE_DIR"
+  chmod 700 "$CAPTURE_DIR"
+  capture=$(mktemp "$CAPTURE_DIR/capture.XXXXXX.txt")
+  chmod 600 "$capture"
+  printf '%s\n' "$template" > "$capture.template"
+  date +%s > "$capture.epoch"
+  printf '%s\n' "$target" > "$capture.target"
+  chmod 600 "$capture.template" "$capture.epoch" "$capture.target"
+  touch -- "$target"
+  write_state active-capture "$capture"
+  clear_pipeline_error
+
+  if voxtype record start --file="$capture"; then
+    write_state recording 1
+  else
+    cleanup_capture "$capture"
+    rm -f -- "$ACTIVE_CAPTURE_FILE"
+    write_state recording 0
+    return 1
+  fi
+}
+
+record_stop() {
+  local capture script
+  capture=$(read_active_capture) || die 'no active Voice Notes capture was found'
+  voxtype record stop || return 1
+  write_state recording 0
+  write_state processing 1
+  rm -f -- "$ACTIVE_CAPTURE_FILE"
+  script=$VOICE_NOTES_EXECUTABLE
+  nohup "$script" finalize "$capture" >> "$STATE_DIR/finalizer.log" 2>&1 &
+}
+
+record_cancel() {
+  local capture=""
+  voxtype record cancel || true
+  capture=$(read_active_capture) || true
+  if [[ -n $capture ]]; then
+    cleanup_capture "$capture"
+  fi
+  rm -f -- "$ACTIVE_CAPTURE_FILE"
+  write_state recording 0
+  write_state processing 0
+  clear_pipeline_error
+}
+
+format_transcription() {
+  local template line epoch
+  template=$(read_template)
+  epoch=$(date +%s)
+  validate_template "$template"
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ -n $line ]]; then
+      render_template_line "$template" "$line" "$epoch"
+      printf '\n'
+    else
+      printf '\n'
+    fi
+  done
+
+}
+
+default_editor() {
+  local editor=nvim
+  if command -v omarchy-default-editor >/dev/null 2>&1; then
+    editor=$(omarchy-default-editor 2>/dev/null || printf 'nvim')
+  fi
+  [[ -n $editor && $editor != *$'\n'* ]] || editor=nvim
+  command -v "$editor" >/dev/null 2>&1 || editor=nvim
+  printf '%s' "$editor"
+}
+
+open_target() {
+  local requested_editor=${1:-default} editor target
+  [[ $# -le 1 ]] || die 'open expects at most one editor name'
+  target=$(read_target)
+
+  case $requested_editor in
+    default)
+      editor=$(default_editor)
+      if [[ ${editor##*/} == nvim ]]; then
+        [[ -x $LIVE_EDIT_EXECUTABLE ]] \
+          || die "bundled live-edit helper is missing: $LIVE_EDIT_EXECUTABLE"
+        exec "$LIVE_EDIT_EXECUTABLE" "$target"
+      fi
+      command -v omarchy-launch-editor >/dev/null 2>&1 \
+        || die "Omarchy's editor launcher is unavailable"
+      exec omarchy-launch-editor --inline "$target"
+      ;;
+    live-edit)
+      [[ -x $LIVE_EDIT_EXECUTABLE ]] || die "bundled live-edit helper is missing: $LIVE_EDIT_EXECUTABLE"
+      exec "$LIVE_EDIT_EXECUTABLE" "$target"
+      ;;
+    omawrite) exec omawrite "$target" ;;
+    *) die "unknown editor '$requested_editor' (use default, live-edit, or omawrite)" ;;
+  esac
+}
+
+launch_target() {
+  local editor target
+  [[ $# -eq 0 ]] || die 'launch takes no arguments'
+  target=$(read_target)
+  editor=$(default_editor)
+
+  if [[ ${editor##*/} == nvim ]]; then
+    [[ -x $LIVE_EDIT_EXECUTABLE ]] \
+      || die "bundled live-edit helper is missing: $LIVE_EDIT_EXECUTABLE"
+    command -v omarchy-launch-or-focus-tui >/dev/null 2>&1 \
+      || die "Omarchy's TUI launcher is unavailable"
+    exec omarchy-launch-or-focus-tui --app-id=voice-notes "$LIVE_EDIT_EXECUTABLE" "$target"
+  fi
+
+  command -v omarchy-launch-editor >/dev/null 2>&1 \
+    || die "Omarchy's editor launcher is unavailable"
+  exec omarchy-launch-editor "$target"
+}
+
+open_bindings() {
+  init_state
+  [[ -f $HYPR_BINDING_FILE ]] \
+    || write_binding_config "$(read_binding)" "$(read_binding_override)"
+  exec nvim "$HYPR_BINDING_FILE"
+}
+
+command=${1:-}
+case $command in
+  init)
+    [[ $# -eq 1 ]] || die 'init takes no arguments'
+    init_state
+    show_state
+    ;;
+  doctor)
+    [[ $# -eq 1 ]] || die 'doctor takes no arguments'
+    doctor_json
+    ;;
+  show)
+    [[ $# -eq 1 ]] || die 'show takes no arguments'
+    show_state
+    ;;
+  state)
+    shift
+    state_json "$@"
+    ;;
+  recent)
+    shift
+    recent_notes "$@"
+    ;;
+  target)
+    shift
+    if [[ $# -eq 0 ]]; then
+      read_target
+      printf '\n'
+    else
+      set_target "$@"
+    fi
+    ;;
+  pick-target)
+    [[ $# -eq 1 ]] || die 'pick-target takes no arguments'
+    pick_target
+    ;;
+  template)
+    shift
+    if [[ $# -eq 0 ]]; then
+      read_template
+      printf '\n'
+    else
+      set_template "$@"
+    fi
+    ;;
+  prefix)
+    shift
+    if [[ $# -eq 0 ]]; then
+      template=$(read_template)
+      printf '%s\n' "${template%%'{text}'*}"
+    else
+      set_prefix "$@"
+    fi
+    ;;
+  binding)
+    shift
+    if [[ $# -eq 0 ]]; then
+      read_binding
+      printf '\n'
+    elif [[ $# -eq 1 && $1 == --install ]]; then
+      install_binding
+    elif [[ $# -eq 1 && $1 == --clear ]]; then
+      clear_binding
+    elif [[ $# -eq 1 && $1 == --remove-integration ]]; then
+      remove_binding_integration
+    elif [[ $# -eq 2 && $1 == --override ]]; then
+      set_binding "$@"
+    else
+      set_binding "$@"
+    fi
+    ;;
+  record)
+    action=${2:-}
+    [[ $# -eq 2 ]] || die 'record expects start, stop, or cancel'
+    case $action in
+      start) record_start ;;
+      stop) record_stop ;;
+      cancel) record_cancel ;;
+      *) die 'record expects start, stop, or cancel' ;;
+    esac
+    ;;
+  format)
+    [[ $# -eq 1 ]] || die 'format takes no arguments'
+    format_transcription
+    ;;
+  finalize)
+    [[ $# -eq 2 ]] || die 'finalize takes one capture path'
+    finalize_capture "$2"
+    ;;
+  open)
+    shift
+    open_target "$@"
+    ;;
+  launch)
+    shift
+    launch_target "$@"
+    ;;
+  open-bindings)
+    [[ $# -eq 1 ]] || die 'open-bindings takes no arguments'
+    open_bindings
+    ;;
+  -h|--help|help) usage ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

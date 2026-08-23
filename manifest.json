@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.pjgeutjens.voicenotes",
+  "name": "Voice Notes",
+  "version": "0.6.0",
+  "author": "Pieter Geutjens",
+  "license": "MIT",
+  "description": "Dictate into a file-backed inbox, preview recent notes, and open the target in your default editor.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Voice Notes",
+    "description": "Manage the active voice-note inbox and inspect recent notes.",
+    "category": "Productivity",
+    "aliases": [
+      "dictation",
+      "inbox",
+      "notes"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
