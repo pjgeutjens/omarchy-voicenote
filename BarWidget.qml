@@ -2,13 +2,14 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "." as VoiceNotesCore
 import "VoiceNotesPresentation.js" as Presentation
 
 BarWidget {
   id: root
-  moduleName: "io.github.pjgeutjens.voicenotes"
+  moduleName: "pjgeutjens.voicenotes"
 
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property string phase: Presentation.normalizePhase(VoiceNotesCore.VoiceNotesState.phase)
@@ -104,7 +105,7 @@ BarWidget {
   }
 
   IpcHandler {
-    target: "io.github.pjgeutjens.voicenotes"
+    target: "pjgeutjens.voicenotes"
 
     function open() { root.open() }
     function close() { root.close() }
@@ -142,9 +143,9 @@ BarWidget {
     active: Presentation.active(root.phase)
     activeColor: {
       var role = Presentation.colorRole(root.phase)
-      if (role === "urgent") return root.bar ? root.bar.urgent : Color.urgent
-      if (role === "accent") return Color.accent
-      return root.bar ? root.bar.barForeground : Color.foreground
+      if (role === "urgent") return root.bar ? root.bar.urgent : Commons.Color.urgent
+      if (role === "accent") return Commons.Color.accent
+      return root.bar ? root.bar.barForeground : Commons.Color.foreground
     }
 
     onPressed: function(buttonCode) {

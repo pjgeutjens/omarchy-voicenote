@@ -2,7 +2,7 @@
 set -euo pipefail
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-plugin_id=io.github.pjgeutjens.voicenotes
+plugin_id=pjgeutjens.voicenotes
 plugin_dir="$HOME/.config/omarchy/plugins/$plugin_id"
 install_cli=0
 replace_cli=0

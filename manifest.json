@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.pjgeutjens.voicenotes",
+  "id": "pjgeutjens.voicenotes",
   "name": "Voice Notes",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "author": "Pieter Geutjens",
   "license": "MIT",
   "description": "Dictate into a file-backed inbox, preview recent notes, and open the target in your default editor.",

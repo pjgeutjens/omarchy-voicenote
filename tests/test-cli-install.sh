@@ -11,7 +11,7 @@ test_home="$test_root/home"
 test_state="$test_root/state"
 test_cli="$test_root/bin"
 fake_bin="$test_root/fake-bin"
-plugin_dir="$test_home/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes"
+plugin_dir="$test_home/.config/omarchy/plugins/pjgeutjens.voicenotes"
 mkdir -p "$plugin_dir/bin" "$plugin_dir/share/live-edit/plugin" "$test_cli" "$fake_bin"
 
 for helper in voice-notes live-edit install-cli uninstall-cli; do

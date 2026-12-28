@@ -1,2 +1,2 @@
-module io.github.pjgeutjens.voicenotes
+module pjgeutjens.voicenotes
 singleton VoiceNotesState 1.0 VoiceNotesState.qml

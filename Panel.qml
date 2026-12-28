@@ -2,13 +2,14 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "." as VoiceNotesCore
 
 Panel {
   id: root
-  moduleName: "io.github.pjgeutjens.voicenotes"
-  ipcTarget: "io.github.pjgeutjens.voicenotes"
+  moduleName: "pjgeutjens.voicenotes"
+  ipcTarget: "pjgeutjens.voicenotes"
   manageIpc: false
 
   property var anchorItem: null
@@ -26,9 +27,9 @@ Panel {
   property bool cursorActive: false
   property string focusSection: "target"
   readonly property var barIdentity: hostWidget || root
-  readonly property color contentForeground: bar ? bar.foreground : Color.foreground
+  readonly property color contentForeground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dimForeground: Qt.darker(contentForeground, 1.5)
-  readonly property color urgentForeground: bar ? bar.urgent : Color.error
+  readonly property color urgentForeground: bar ? bar.urgent : Commons.Color.urgent
   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
 
   function open() { root.controller.show() }
@@ -1014,7 +1015,7 @@ Panel {
           + "\n\nOverride it while Voice Notes uses this keybinding? Its original configuration stays untouched and returns when you change the keybinding.")
         cancelText: "Cancel"
         confirmText: "Override"
-        background: bar ? bar.background : Color.background
+        background: bar ? bar.background : Commons.Color.background
         foreground: root.contentForeground
         fontFamily: root.contentFontFamily
         onCanceled: root.cancelBindingOverride()

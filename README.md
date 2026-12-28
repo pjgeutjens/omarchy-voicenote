@@ -39,7 +39,7 @@ managed Hyprland integration.
 Update an installed copy with:
 
 ```sh
-omarchy plugin update io.github.pjgeutjens.voicenotes
+omarchy plugin update pjgeutjens.voicenotes
 ```
 
 ### Optional terminal commands
@@ -48,7 +48,7 @@ The plugin works without global commands. To additionally make `voice-notes`
 and the general-purpose `live-edit` command available under `~/.local/bin`, run:
 
 ```sh
-~/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes/bin/install-cli
+~/.config/omarchy/plugins/pjgeutjens.voicenotes/bin/install-cli
 ```
 
 Existing command names are never replaced silently. In an interactive terminal,
@@ -57,7 +57,7 @@ the explicit `--replace` option is supplied. Before removing the plugin, remove
 the owned links and restore any backups with:
 
 ```sh
-~/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes/bin/uninstall-cli
+~/.config/omarchy/plugins/pjgeutjens.voicenotes/bin/uninstall-cli
 ```
 
 ## Local development installation
@@ -193,10 +193,10 @@ Before removing the plugin, remove its managed Hyprland integration while the
 bundled helper is still available:
 
 ```sh
-plugin="$HOME/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes"
+plugin="$HOME/.config/omarchy/plugins/pjgeutjens.voicenotes"
 "$plugin/bin/voice-notes" binding --remove-integration
 "$plugin/bin/uninstall-cli"
-omarchy plugin remove io.github.pjgeutjens.voicenotes
+omarchy plugin remove pjgeutjens.voicenotes
 ```
 
 The cleanup removes only the recognized Voice Notes binding file, its exact
@@ -220,3 +220,11 @@ text mode to plugins.
 
 Validation includes the complete capture pipeline and the bar presentation for
 every lifecycle phase.
+
+## Omarchy 4.5 / 4.6+ relisting
+
+This release uses `pjgeutjens.voicenotes` because the marketplace permanently retired `io.github.pjgeutjens.voicenotes` during its compatibility cleanup. Omarchy theme colors are qualified through `Commons.Color` for Qt 6.12.
+
+When replacing an existing installation, disable the old widget first with `omarchy plugin disable io.github.pjgeutjens.voicenotes`, then install this repository using the command above. Keep the existing data directories. Widget preferences stored in Omarchy's shell settings belong to the old ID and must be selected again for the new widget. The release does not rewrite those settings or enable a second copy automatically.
+
+Reinstall the managed recording keybinding from the new widget after switching IDs so its command points to the new plugin directory.

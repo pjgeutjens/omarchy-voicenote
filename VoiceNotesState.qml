@@ -46,7 +46,7 @@ Item {
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME")
     || Quickshell.env("HOME") + "/.local/state"
   readonly property string pluginRoot: Quickshell.env("HOME")
-    + "/.config/omarchy/plugins/io.github.pjgeutjens.voicenotes"
+    + "/.config/omarchy/plugins/pjgeutjens.voicenotes"
   readonly property string voiceNotesCommand: pluginRoot + "/bin/voice-notes"
   readonly property string phaseStatePath: stateHome + "/voice-notes/phase"
 
