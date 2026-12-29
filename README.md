@@ -17,6 +17,7 @@ A compact Omarchy bar plugin for a file-backed voice-note inbox.
 - Omarchy Quattro
 - An editor selected through `omarchy default editor`
 - A running Voxtype transcription engine
+- Python 3 for descriptor-bound file operations
 - `jq` and `flock`, both available in the normal Omarchy environment
 
 The plugin checks these prerequisites in its panel. Its `voice-notes` and
@@ -51,10 +52,7 @@ and the general-purpose `live-edit` command available under `~/.local/bin`, run:
 ~/.config/omarchy/plugins/pjgeutjens.voicenotes/bin/install-cli
 ```
 
-Existing command names are never replaced silently. In an interactive terminal,
-the installer offers to back up a collision; in automation it refuses unless
-the explicit `--replace` option is supplied. Before removing the plugin, remove
-the owned links and restore any backups with:
+Existing command names are never replaced. If a collision exists, move the old command manually and retry. The old `--replace` option is rejected; command links are created atomically without overwriting an entry that appears concurrently. Before removing owned command links, run:
 
 ```sh
 ~/.config/omarchy/plugins/pjgeutjens.voicenotes/bin/uninstall-cli
@@ -70,8 +68,8 @@ To validate a working tree without installing from GitHub:
 
 The local installer validates and copies the complete self-contained plugin into
 `~/.config/omarchy/plugins`, then enables it on the right side of the bar. Pass
-`--cli` to explicitly request terminal command links, or `--replace-cli` after
-reviewing a reported collision. It does not overwrite the user's existing target
+`--cli` to explicitly request terminal command links. Move any conflicting
+commands manually before installing those optional links. It does not overwrite the user's existing target
 or line template and never modifies Voxtype configuration. A fresh install does
 not modify Hyprland either. Local validation uses `qmltestrunner` from the
 `qt6-declarative` package and reports that dependency explicitly when it is absent.
@@ -228,3 +226,9 @@ This release uses `pjgeutjens.voicenotes` because the marketplace permanently re
 When replacing an existing installation, disable the old widget first with `omarchy plugin disable io.github.pjgeutjens.voicenotes`, then install this repository using the command above. Keep the existing data directories. Widget preferences stored in Omarchy's shell settings belong to the old ID and must be selected again for the new widget. The release does not rewrite those settings or enable a second copy automatically.
 
 Reinstall the managed recording keybinding from the new widget after switching IDs so its command points to the new plugin directory.
+
+## Capture safety
+
+New transcript and capture files are created with mode `0600`. Transcript appends open and validate the same no-follow file descriptor beneath descriptor-held parent directories; symlinked ancestors and destinations are rejected. Transcript previews enter JSON serialization through stdin rather than child-process arguments. Existing target-file permissions are preserved.
+
+Each Voxtype call has a five-second process-group deadline. The detached finalizer has a 130-second total deadline. On failure or timeout, the capture is retained, busy state is cleared and the panel reports an error for recovery. The optional CLI installer never moves or replaces an existing command; resolve collisions manually.

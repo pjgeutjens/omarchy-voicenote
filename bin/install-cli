@@ -1,98 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() {
-  cat <<'EOF'
-Usage: install-cli [--replace]
-
-Create optional voice-notes and live-edit command links in ~/.local/bin.
-Existing commands are never replaced without an interactive confirmation or
-the explicit --replace option. Replaced entries are backed up for uninstall-cli.
-EOF
-}
-
-die() {
-  printf 'install-cli: %s\n' "$*" >&2
-  exit 1
-}
-
-replace=0
 case ${1:-} in
+  -h|--help)
+    printf '%s\n' 'Create optional voice-notes and live-edit links without replacing existing commands.'
+    exit 0 ;;
   '') ;;
-  --replace) replace=1 ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage >&2; exit 2 ;;
+  *) printf '%s\n' 'Automatic replacement is disabled. Move existing commands manually, then rerun install-cli.' >&2; exit 1 ;;
 esac
-(( $# <= 1 )) || { usage >&2; exit 2; }
-
-executable=$(realpath -- "${BASH_SOURCE[0]}")
-plugin_root=$(cd -- "$(dirname -- "$executable")/.." && pwd)
-bin_dir=${VOICE_NOTES_CLI_DIR:-"$HOME/.local/bin"}
-state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/voice-notes/cli-links"
-commands=(voice-notes live-edit)
-
-mkdir -p -- "$bin_dir" "$state_dir"
-chmod 700 "$state_dir"
-
-for name in "${commands[@]}"; do
-  source_path="$plugin_root/bin/$name"
-  destination="$bin_dir/$name"
-  state_file="$state_dir/$name.backup"
-  [[ -x $source_path ]] || die "bundled helper is missing or not executable: $source_path"
-
-  if [[ -L $destination ]] \
-      && [[ $(realpath -m -- "$destination") == $(realpath -- "$source_path") ]]; then
-    continue
-  fi
-  [[ ! -e $destination && ! -L $destination ]] && continue
-  [[ ! -d $destination ]] || die "refusing to replace directory: $destination"
-  if [[ -f $state_file ]]; then
-    IFS= read -r pending_backup < "$state_file" || true
-    if [[ -n ${pending_backup:-} && -e $pending_backup ]]; then
-      die "a previous backup is still pending at $pending_backup; run uninstall-cli first"
-    fi
-  fi
-
-  if ((replace == 0)); then
-    if [[ -t 0 && -t 1 ]]; then
-      printf 'A command already exists at %s.\n' "$destination" >&2
-      read -r -p "Back it up and install Voice Notes' $name link? [y/N] " answer
-      [[ $answer == [yY] || $answer == [yY][eE][sS] ]] \
-        || die 'cancelled without changing command links'
-    else
-      die "command collision at $destination; inspect it, then rerun with --replace to back it up"
-    fi
-  fi
-done
-
-for name in "${commands[@]}"; do
-  source_path="$plugin_root/bin/$name"
-  destination="$bin_dir/$name"
-  state_file="$state_dir/$name.backup"
-
-  if [[ -L $destination ]] \
-      && [[ $(realpath -m -- "$destination") == $(realpath -- "$source_path") ]]; then
-    printf '%s already points to the bundled helper.\n' "$destination"
-    continue
-  fi
-
-  if [[ -e $destination || -L $destination ]]; then
-    backup="$destination.voice-notes-backup.$(date +%s).$$"
-    mv -- "$destination" "$backup"
-    printf '%s\n' "$backup" > "$state_file"
-    chmod 600 "$state_file"
-    printf 'Backed up %s to %s\n' "$destination" "$backup"
-  else
-    if [[ -f $state_file ]]; then
-      IFS= read -r pending_backup < "$state_file" || true
-      [[ -n ${pending_backup:-} && -e $pending_backup ]] || rm -f -- "$state_file"
-    fi
-  fi
-
-  temporary="$destination.voice-notes-link.$$"
-  ln -s -- "$source_path" "$temporary"
-  mv -T -- "$temporary" "$destination"
-  printf 'Installed %s -> %s\n' "$destination" "$source_path"
-done
-
-printf 'Terminal helpers are active. Run uninstall-cli from the plugin folder before removing the plugin.\n'
+plugin_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+exec python3 "$plugin_root/bin/voice_notes_files.py" install-cli "$plugin_root" "${VOICE_NOTES_CLI_DIR:-$HOME/.local/bin}"

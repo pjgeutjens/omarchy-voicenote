@@ -28,6 +28,7 @@ for file in manifest.json qmldir VoiceNotesState.qml VoiceNotesPhase.js VoiceNot
   BarWidget.qml Panel.qml README.md; do
   install -m644 "$source_dir/$file" "$plugin_dir/$file"
 done
+install -Dm644 "$source_dir/bin/voice_notes_files.py" "$plugin_dir/bin/voice_notes_files.py"
 for file in voice-notes live-edit install-cli uninstall-cli; do
   install -Dm755 "$source_dir/bin/$file" "$plugin_dir/bin/$file"
 done

@@ -14,6 +14,7 @@ fake_bin="$test_root/fake-bin"
 plugin_dir="$test_home/.config/omarchy/plugins/pjgeutjens.voicenotes"
 mkdir -p "$plugin_dir/bin" "$plugin_dir/share/live-edit/plugin" "$test_cli" "$fake_bin"
 
+cp -- "$repo_dir/bin/voice_notes_files.py" "$plugin_dir/bin/voice_notes_files.py"
 for helper in voice-notes live-edit install-cli uninstall-cli; do
   cp -- "$repo_dir/bin/$helper" "$plugin_dir/bin/$helper"
 done
@@ -68,23 +69,16 @@ fi
 [[ $(<"$test_cli/voice-notes") == 'existing command' ]]
 [[ ! -e $test_cli/live-edit && ! -L $test_cli/live-edit ]]
 
-HOME="$test_home" XDG_STATE_HOME="$test_state" VOICE_NOTES_CLI_DIR="$test_cli" \
-  "$plugin_dir/bin/install-cli" --replace >/dev/null
-[[ -L $test_cli/voice-notes && -L $test_cli/live-edit ]]
-backup=$(<"$test_state/voice-notes/cli-links/voice-notes.backup")
-[[ -f $backup && $(<"$backup") == 'existing command' ]]
-
-# Reinstalling a manually removed owned link must not orphan its pending backup.
-rm -- "$test_cli/voice-notes"
-HOME="$test_home" XDG_STATE_HOME="$test_state" VOICE_NOTES_CLI_DIR="$test_cli" \
-  "$plugin_dir/bin/install-cli" >/dev/null
-[[ -L $test_cli/voice-notes ]]
-[[ $(<"$test_state/voice-notes/cli-links/voice-notes.backup") == "$backup" ]]
-
-HOME="$test_home" XDG_STATE_HOME="$test_state" VOICE_NOTES_CLI_DIR="$test_cli" \
-  "$plugin_dir/bin/uninstall-cli" >/dev/null
-[[ -f $test_cli/voice-notes && ! -L $test_cli/voice-notes ]]
+if HOME="$test_home" XDG_STATE_HOME="$test_state" VOICE_NOTES_CLI_DIR="$test_cli" \
+  "$plugin_dir/bin/install-cli" --replace >/dev/null 2>&1; then
+  echo 'replacement must be refused' >&2
+  exit 1
+fi
 [[ $(<"$test_cli/voice-notes") == 'existing command' ]]
-[[ ! -e $test_cli/live-edit && ! -L $test_cli/live-edit ]]
-
+# A user can move the conflicting command explicitly and retry safely.
+mv "$test_cli/voice-notes" "$test_cli/voice-notes.saved"
+HOME="$test_home" XDG_STATE_HOME="$test_state" VOICE_NOTES_CLI_DIR="$test_cli" \
+  "$plugin_dir/bin/install-cli"
+[[ -L $test_cli/voice-notes && -L $test_cli/live-edit ]]
+[[ $(<"$test_cli/voice-notes.saved") == 'existing command' ]]
 printf 'CLI install tests passed\n'

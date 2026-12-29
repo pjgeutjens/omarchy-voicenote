@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+umask 077
 
 VOICE_NOTES_EXECUTABLE=$(realpath -- "${BASH_SOURCE[0]}")
 BIN_DIR=$(dirname -- "$VOICE_NOTES_EXECUTABLE")
@@ -817,46 +818,11 @@ show_state() {
 }
 
 recent_notes() {
-  local count target file_size skip=0 truncated=false
+  local count target
   [[ $# -le 1 ]] || die 'recent expects at most one count'
   count=$(validate_count "${1:-5}")
   target=$(read_target)
-  [[ -f $target ]] || return 0
-  [[ -r $target ]] || die "target is not readable: $target"
-  file_size=$(stat -Lc '%s' -- "$target") \
-    || die "could not inspect target size: $target"
-  if (( file_size > RECENT_INPUT_BYTE_LIMIT )); then
-    truncated=true
-    skip=$((file_size - RECENT_INPUT_BYTE_LIMIT))
-  fi
-
-  # Bound the bytes read before line processing or JSON serialization. If the
-  # chunk starts in the middle of a line, omit that partial line; an oversized
-  # final line is represented by a fixed-size placeholder instead.
-  LC_ALL=C dd if="$target" iflag=nonblock,skip_bytes,count_bytes \
-      skip="$skip" count="$RECENT_INPUT_BYTE_LIMIT" status=none \
-    | LC_ALL=C awk \
-      -v count="$count" \
-      -v line_limit="$RECENT_LINE_BYTE_LIMIT" \
-      -v truncated="$truncated" '
-        NR == 1 && truncated == "true" { next }
-        {
-          line = $0
-          if (length(line) > line_limit)
-            line = substr(line, 1, line_limit) "... [truncated]"
-          notes[seen % count] = line
-          seen++
-        }
-        END {
-          if (seen == 0 && truncated == "true") {
-            print "[Latest note omitted: exceeds preview limit]"
-            exit
-          }
-          start = seen > count ? seen - count : 0
-          for (i = start; i < seen; i++)
-            print notes[i % count]
-        }
-      '
+  python3 "$BIN_DIR/voice_notes_files.py" recent "$target" "$count"
 }
 
 add_doctor_check() {
@@ -884,7 +850,7 @@ doctor_json() {
 
   if command -v voxtype >/dev/null 2>&1; then
     add_doctor_check voxtype "Voxtype installed" true true "Found $(command -v voxtype)"
-    status_json=$(voxtype status --extended --format json 2>/dev/null || true)
+    status_json=$(voxtype_call status --extended --format json 2>/dev/null | head -c 8192 || true)
     status_class=$(jq -r '.class // empty' <<< "$status_json" 2>/dev/null || true)
     case $status_class in
       idle|recording|transcribing)
@@ -991,7 +957,8 @@ state_json() {
   legacy_prefix=${template%%'{text}'*}
   binding=$(read_binding)
   binding_override=$(read_binding_override)
-  recent=$(recent_notes "$count")
+  # An unsafe or unavailable target must not hide capture recovery status.
+  recent=$(recent_notes "$count" 2>/dev/null || true)
   is_recording && recording=true
   is_processing && processing=true
   phase_record=$(read_current_phase_record)
@@ -999,7 +966,7 @@ state_json() {
   pipeline_error=$(read_pipeline_error)
   doctor=$(doctor_json)
 
-  jq -cn \
+  builtin printf '%s' "$recent" | jq -Rs \
     --arg target "$target" \
     --arg template "$template" \
     --arg prefix "$legacy_prefix" \
@@ -1007,13 +974,12 @@ state_json() {
     --arg bindingOverride "$binding_override" \
     --arg phase "$phase" \
     --arg phaseRecord "$phase_record" \
-    --arg recent "$recent" \
     --arg pipelineError "$pipeline_error" \
     --argjson doctor "$doctor" \
     --argjson count "$count" \
     --argjson recording "$recording" \
     --argjson processing "$processing" \
-    '{target: $target, template: $template, prefix: $prefix, binding: $binding,
+    '. as $recent | {target: $target, template: $template, prefix: $prefix, binding: $binding,
       bindingOverride: ($bindingOverride == "1"), count: $count,
       phase: $phase, phaseRecord: $phaseRecord,
       recording: $recording, processing: $processing,
@@ -1021,45 +987,50 @@ state_json() {
       recent: (if $recent == "" then [] else ($recent | split("\n")) end)}'
 }
 
+voxtype_call() {
+  local duration=${VOICE_NOTES_CALL_TIMEOUT:-5}
+  [[ $duration =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  awk -v value="$duration" 'BEGIN { exit !(value > 0 && value <= 5) }' || return 1
+  timeout --signal=TERM --kill-after=1 "$duration" voxtype "$@"
+}
+
+finalize_supervised() {
+  local capture=$1 duration=${VOICE_NOTES_FINALIZE_TIMEOUT:-130}
+  if [[ ! $duration =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v value="$duration" 'BEGIN { exit !(value > 0 && value <= 130) }'; then
+    duration=130
+  fi
+  local status=0
+  timeout --signal=TERM --kill-after=1 "$duration" "$VOICE_NOTES_EXECUTABLE" _finalize "$capture" || status=$?
+  ((status == 0)) && return 0
+  if ((status == 124 || status == 137)) || [[ -z $(read_pipeline_error) ]]; then
+    finalize_failure "$capture" 'Transcription finalizer failed or exceeded its wall-clock deadline.'
+  fi
+  return 1
+}
+
 voxtype_status_class() {
   local status
-  status=$(voxtype status --extended --format json 2>/dev/null || true)
+  status=$(voxtype_call status --extended --format json 2>/dev/null | head -c 8192 || true)
   jq -r '.class // empty' <<< "$status" 2>/dev/null || true
 }
 
 format_file_with_template() {
   local source=$1 template=$2 epoch=$3 destination=$4 line
   validate_template "$template"
-  : > "$destination"
-  chmod 600 "$destination"
-  while IFS= read -r line || [[ -n $line ]]; do
-    if [[ -n $line ]]; then
-      render_template_line "$template" "$line" "$epoch" >> "$destination"
-      printf '\n' >> "$destination"
-    else
-      printf '\n' >> "$destination"
-    fi
-  done < "$source"
+  python3 "$BIN_DIR/voice_notes_files.py" stream "$source" | {
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ -n $line ]]; then
+        render_template_line "$template" "$line" "$epoch"
+        printf '\n'
+      else
+        printf '\n'
+      fi
+    done
+  } | python3 "$BIN_DIR/voice_notes_files.py" write-new "$destination"
 }
 
 append_payload_unlocked() {
-  local payload=$1 target=$2 size last_byte=""
-  target_is_appendable "$target" || return 1
-
-  size=$(stat -Lc '%s' -- "$target") || return 1
-  if (( size > 0 )); then
-    last_byte=$(dd if="$target" iflag=nonblock,skip_bytes,count_bytes \
-      skip="$((size - 1))" count=1 status=none \
-      | od -An -tuC | tr -d '[:space:]')
-  fi
-
-  # O_NONBLOCK closes the small validation/open race: even if the selected
-  # path is replaced by a FIFO after the regular-file check, opening the append
-  # destination fails promptly rather than stranding the detached finalizer.
-  {
-    [[ -z $last_byte || $last_byte == 10 ]] || printf '\n'
-    cat -- "$payload"
-  } | dd of="$target" oflag=append,nonblock conv=notrunc status=none
+  python3 "$BIN_DIR/voice_notes_files.py" append "$1" "$2"
 }
 
 append_payload() {
@@ -1194,11 +1165,11 @@ record_start() {
   date +%s > "$capture.epoch"
   printf '%s\n' "$target" > "$capture.target"
   chmod 600 "$capture.template" "$capture.epoch" "$capture.target"
-  touch -- "$target"
+  python3 "$BIN_DIR/voice_notes_files.py" create "$target" || return 1
   write_state active-capture "$capture"
   clear_pipeline_error
 
-  if voxtype record start --file="$capture"; then
+  if voxtype_call record start --file="$capture" >/dev/null 2>&1; then
     write_state recording 1
     write_phase recording
   else
@@ -1214,20 +1185,28 @@ record_start() {
 record_stop() {
   local capture script
   capture=$(read_active_capture) || die 'no active Voice Notes capture was found'
-  voxtype record stop || return 1
+  if ! voxtype_call record stop >/dev/null 2>&1; then
+    finalize_failure "$capture" 'Voxtype stop failed or timed out.'
+    return 1
+  fi
   write_state recording 0
   write_state processing 1
   write_phase transcribing
   rm -f -- "$ACTIVE_CAPTURE_FILE"
   script=$VOICE_NOTES_EXECUTABLE
-  nohup "$script" finalize "$capture" >> "$STATE_DIR/finalizer.log" 2>&1 &
+  # Recovery errors are persisted as private state, not through a pathname
+  # redirection that could block before the supervisor starts.
+  nohup "$script" finalize "$capture" </dev/null >/dev/null 2>&1 &
 }
 
 record_cancel() {
   local capture=""
   capture=$(read_active_capture) || true
   [[ -n $capture ]] || die 'no active Voice Notes recording was found'
-  voxtype record cancel || true
+  if ! voxtype_call record cancel >/dev/null 2>&1; then
+    finalize_failure "$capture" 'Voxtype cancellation failed or timed out.'
+    return 1
+  fi
   cleanup_capture "$capture"
   rm -f -- "$ACTIVE_CAPTURE_FILE"
   write_state recording 0
@@ -1404,9 +1383,13 @@ case $command in
     [[ $# -eq 1 ]] || die 'format takes no arguments'
     format_transcription
     ;;
+  _finalize)
+    shift
+    finalize_capture "$@"
+    ;;
   finalize)
     [[ $# -eq 2 ]] || die 'finalize takes one capture path'
-    finalize_capture "$2"
+    finalize_supervised "$2"
     ;;
   open)
     shift

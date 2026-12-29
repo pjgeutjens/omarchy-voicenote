@@ -32,3 +32,5 @@ done
 "$plugin_dir/tests/test-live-edit.sh"
 "$plugin_dir/tests/test-editor-launch.sh"
 "$plugin_dir/tests/test-cli-install.sh"
+
+python3 -m unittest discover -s "$plugin_dir/tests" -p "test_file_security.py"
