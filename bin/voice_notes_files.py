@@ -58,6 +58,12 @@ def target_file(path: str, *, create: bool = False, writable: bool = False):
                 or info.st_nlink != 1
             ):
                 raise ValueError("target must be a user-owned regular file")
+            if writable:
+                # Upgrade legacy transcripts through the validated descriptor,
+                # before reading or appending any new dictated content.
+                os.fchmod(descriptor, 0o600)
+                if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o600:
+                    raise PermissionError("target must be private before writing")
             yield descriptor
         finally:
             os.close(descriptor)

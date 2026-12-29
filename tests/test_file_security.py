@@ -29,6 +29,36 @@ class FileSecurityTests(unittest.TestCase):
                 os.umask(previous)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_existing_shared_transcript_is_private_before_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target, payload = root / "notes", root / "payload"
+            target.write_text("old note\n")
+            target.chmod(0o644)
+            payload.write_text("new private note\n")
+            real_write = os.write
+
+            def inspect_write(descriptor, data):
+                self.assertEqual(os.fstat(descriptor).st_mode & 0o777, 0o600)
+                return real_write(descriptor, data)
+
+            with mock.patch.object(os, "write", side_effect=inspect_write):
+                files.append_payload(str(payload), str(target))
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.read_text(), "old note\nnew private note\n")
+
+    def test_failed_privacy_repair_prevents_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target, payload = root / "notes", root / "payload"
+            target.write_text("unchanged")
+            target.chmod(0o644)
+            payload.write_text("private")
+            with mock.patch.object(os, "fchmod", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    files.append_payload(str(payload), str(target))
+            self.assertEqual(target.read_text(), "unchanged")
+
     def test_symlink_and_parent_symlink_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

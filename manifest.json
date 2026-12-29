@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pjgeutjens.voicenotes",
   "name": "Voice Notes",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "author": "Pieter Geutjens",
   "license": "MIT",
   "description": "Dictate into a file-backed inbox, preview recent notes, and open the target in your default editor.",

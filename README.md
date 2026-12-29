@@ -232,3 +232,5 @@ Reinstall the managed recording keybinding from the new widget after switching I
 New transcript and capture files are created with mode `0600`. Transcript appends open and validate the same no-follow file descriptor beneath descriptor-held parent directories; symlinked ancestors and destinations are rejected. Transcript previews enter JSON serialization through stdin rather than child-process arguments. Existing target-file permissions are preserved.
 
 Each Voxtype call has a five-second process-group deadline. The detached finalizer has a 130-second total deadline. On failure or timeout, the capture is retained, busy state is cleared and the panel reports an error for recovery. The optional CLI installer never moves or replaces an existing command; resolve collisions manually.
+
+Existing transcript targets are restricted to owner-only permissions (0600) through the validated file descriptor before any new append. If that privacy upgrade fails, the append is refused and the capture remains available for recovery.
